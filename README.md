@@ -34,9 +34,13 @@
 
 ## 快速开始
 
-**最省事的一条路**：装好 Python 后，双击 `幼雅.bat`，直接在黑窗口里敲 `显示 "你好，幼雅"` 回车。
-零基础看 [`先看我.txt`](先看我.txt)（三分钟上手）；想下载压缩包而不用 git，去
-[Releases](https://github.com/qianbingyaowang/youya/releases) 抓 `幼雅-0.12.4.zip`，解压双击 `幼雅.bat` 即可。
+**最省事的一条路**：去 [Releases](https://github.com/qianbingyaowang/youya/releases) 下
+`youya-0.12.4-portable.zip`（约 14 MB，**内置 Python**，不用装任何环境），解压后双击
+`创建桌面快捷方式.bat`，桌面就会有「幼雅IDE」和「幼雅（终端）」两个图标，双击即写代码。
+
+不想下大包、机器上已有 Python 3.9+，可以下轻量的 `youya-0.12.4.zip`（不到 1 MB）：
+解压后双击 `幼雅.bat`，直接在黑窗口里敲 `显示 "你好，幼雅"` 回车。零基础看
+[`先看我.txt`](先看我.txt)（三分钟上手）。
 
 需要 Python 3.9+；要用 `构建`（原生编译）还需要一个 C 编译器（gcc / clang / MSVC 任一）。
 
