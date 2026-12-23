@@ -1,0 +1,421 @@
+{
+  "name": "幼雅",
+  "scopeName": "source.zwyy",
+  "fileTypes": [
+    "zwyy"
+  ],
+  "patterns": [
+    {
+      "include": "#comment"
+    },
+    {
+      "include": "#declarationName"
+    },
+    {
+      "include": "#string"
+    },
+    {
+      "include": "#number"
+    },
+    {
+      "include": "#bridge"
+    },
+    {
+      "include": "#pyBlock"
+    },
+    {
+      "include": "#cBlock"
+    },
+    {
+      "include": "#keywordControl"
+    },
+    {
+      "include": "#keywordDeclare"
+    },
+    {
+      "include": "#keywordOutput"
+    },
+    {
+      "include": "#keywordModifier"
+    },
+    {
+      "include": "#keywordWord"
+    },
+    {
+      "include": "#keywordLiteral"
+    },
+    {
+      "include": "#typeName"
+    },
+    {
+      "include": "#builtinCall"
+    },
+    {
+      "include": "#memberAccess"
+    },
+    {
+      "include": "#operator"
+    },
+    {
+      "include": "#punctuation"
+    }
+  ],
+  "repository": {
+    "comment": {
+      "patterns": [
+        {
+          "name": "comment.block.documentation.zwyy",
+          "match": "##.*$"
+        },
+        {
+          "name": "comment.line.number-sign.zwyy",
+          "match": "#.*$"
+        }
+      ]
+    },
+    "declarationName": {
+      "patterns": [
+        {
+          "match": "(定义|函数)\\s+([一-龥\\w]+)",
+          "captures": {
+            "1": {
+              "name": "storage.type.function.zwyy"
+            },
+            "2": {
+              "name": "entity.name.function.zwyy"
+            }
+          }
+        },
+        {
+          "match": "(类)\\s+([一-龥\\w]+)",
+          "captures": {
+            "1": {
+              "name": "storage.type.class.zwyy"
+            },
+            "2": {
+              "name": "entity.name.type.class.zwyy"
+            }
+          }
+        },
+        {
+          "match": "(枚举)\\s+([一-龥\\w]+)",
+          "captures": {
+            "1": {
+              "name": "storage.type.enum.zwyy"
+            },
+            "2": {
+              "name": "entity.name.type.enum.zwyy"
+            }
+          }
+        },
+        {
+          "match": "(协议)\\s+([一-龥\\w]+)",
+          "captures": {
+            "1": {
+              "name": "storage.type.interface.zwyy"
+            },
+            "2": {
+              "name": "entity.name.type.interface.zwyy"
+            }
+          }
+        },
+        {
+          "match": "(继承)\\s+([一-龥\\w]+)",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.extends.zwyy"
+            },
+            "2": {
+              "name": "entity.other.inherited-class.zwyy"
+            }
+          }
+        },
+        {
+          "match": "(属性)\\s+([一-龥\\w]+)",
+          "captures": {
+            "1": {
+              "name": "storage.type.property.zwyy"
+            },
+            "2": {
+              "name": "variable.other.property.zwyy"
+            }
+          }
+        },
+        {
+          "match": "(常|常量)\\s+([一-龥\\w]+)",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.zwyy"
+            },
+            "2": {
+              "name": "variable.other.constant.zwyy"
+            }
+          }
+        }
+      ]
+    },
+    "string": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.zwyy",
+          "begin": "\"",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.zwyy"
+            }
+          },
+          "end": "\"",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.zwyy"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#escape"
+            },
+            {
+              "include": "#interpolation"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.chinese.zwyy",
+          "begin": "“",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.zwyy"
+            }
+          },
+          "end": "”",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.zwyy"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#escape"
+            },
+            {
+              "include": "#interpolation"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.zwyy",
+          "begin": "'",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.zwyy"
+            }
+          },
+          "end": "'",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.zwyy"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#escape"
+            },
+            {
+              "include": "#interpolation"
+            }
+          ]
+        }
+      ]
+    },
+    "escape": {
+      "name": "constant.character.escape.zwyy",
+      "match": "\\\\."
+    },
+    "interpolation": {
+      "name": "meta.interpolation.zwyy",
+      "begin": "\\{",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.section.interpolation.begin.zwyy"
+        }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.interpolation.end.zwyy"
+        }
+      },
+      "patterns": [
+        {
+          "include": "source.zwyy"
+        }
+      ]
+    },
+    "number": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.zwyy",
+          "match": "(?<![\\w.一-龥])\\d+\\.\\d+"
+        },
+        {
+          "name": "constant.numeric.integer.zwyy",
+          "match": "(?<![\\w.一-龥])\\d+"
+        }
+      ]
+    },
+    "keywordControl": {
+      "name": "keyword.control.zwyy",
+      "match": "(?<![\\w一-龥])(?:否则如果|错误返回|再若|如果|否则|最后|则|循环|遍历|跳出|继续|跳过|下一位|中断|停止|匹配|情形|返回|抛出|重抛|断言|延迟|使用|试错|最终|导入|从|作为|导出|完成|声明)(?![\\w一-龥])"
+    },
+    "bridge": {
+      "comment": "桥指令：导入幼雅 / 导出幼雅（0.9.1）",
+      "match": "(?<![\\w一-龥])(导入幼雅|导出幼雅)(?![\\w一-龥])",
+      "name": "keyword.other.bridge.zwyy"
+    },
+    "pyBlock": {
+      "name": "meta.embedded.block.python.zwyy",
+      "comment": "内嵌 Python 段：py … end，中间直接借用 VS Code 自带的 Python 高亮",
+      "begin": "(?<![\\w一-龥])(py)(?=[ \\t]|$)",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.other.py.zwyy"
+        }
+      },
+      "end": "(?<![\\w一-龥])(end)(?=[ \\t]*(?:#.*)?$)",
+      "endCaptures": {
+        "1": {
+          "name": "keyword.other.end.zwyy"
+        }
+      },
+      "contentName": "source.python",
+      "patterns": [
+        {
+          "include": "source.python"
+        }
+      ]
+    },
+    "cBlock": {
+      "name": "meta.embedded.block.c.zwyy",
+      "comment": "内嵌 C 段：c … end（0.9.2），借用 VS Code 自带的 C 高亮",
+      "begin": "(?<![\\w一-龥])(c)(?=[ \\t]|$)",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.other.c.zwyy"
+        }
+      },
+      "end": "(?<![\\w一-龥])(end)(?=[ \\t]*(?:#.*)?$)",
+      "endCaptures": {
+        "1": {
+          "name": "keyword.other.end.zwyy"
+        }
+      },
+      "contentName": "source.c",
+      "patterns": [
+        {
+          "comment": "c 段里的桥指令整行上桥色（0.9.3）",
+          "match": "^[ \\t]*(?:导入幼雅|导出幼雅).*$",
+          "name": "keyword.other.bridge.zwyy"
+        },
+        {
+          "include": "source.c"
+        }
+      ]
+    },
+    "keywordDeclare": {
+      "name": "keyword.other.declare.zwyy",
+      "match": "(?<![\\w一-龥])(?:定义|函数|类|枚举|协议|构造|属性|继承|父类|符合|扩展|取|设)(?![\\w一-龥])"
+    },
+    "keywordOutput": {
+      "name": "support.function.builtin.zwyy",
+      "match": "(?<![\\w一-龥])(?:显示|输出|打印|构建|写入)(?![\\w一-龥])"
+    },
+    "keywordModifier": {
+      "name": "storage.modifier.zwyy",
+      "match": "(?<![\\w一-龥])(?:私有|只读|不可变|静态|重写|新|编译期|纯|测试|产出)(?![\\w一-龥])"
+    },
+    "keywordWord": {
+      "patterns": [
+        {
+          "name": "keyword.operator.logical.zwyy",
+          "match": "(?<![\\w一-龥])(?:与|且|或|或者|非|并且|以及)(?![\\w一-龥])"
+        },
+        {
+          "name": "keyword.operator.word.zwyy",
+          "match": "(?<![\\w一-龥])(?:属于|是|中|成员|每个)(?![\\w一-龥])"
+        }
+      ]
+    },
+    "keywordLiteral": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.zwyy",
+          "match": "(?<![\\w一-龥])(?:真|假)(?![\\w一-龥])"
+        },
+        {
+          "name": "constant.language.null.zwyy",
+          "match": "(?<![\\w一-龥])(?:空)(?![\\w一-龥])"
+        },
+        {
+          "name": "variable.language.self.zwyy",
+          "match": "(?<![\\w一-龥])(?:自身|父类)(?![\\w一-龥])"
+        }
+      ]
+    },
+    "typeName": {
+      "name": "support.type.zwyy",
+      "match": "(?<![\\w一-龥])(?:整数|小数|文本|布尔|任意|列表|元组|字典|集合|数字|大数)(?![\\w一-龥])"
+    },
+    "builtinCall": {
+      "name": "support.function.zwyy",
+      "match": "(?<![\\w一-龥])(?:长度|类型|同一|哈希|兜底|检视|是否空|整数|小数|文本|布尔|试转整数|试转小数|绝对值|取整|向下取整|向上取整|四舍五入|最小|最大|求和|平均|区间|带序号|映射|筛选|归约|排序|反转|连接|断言|退出|输入|输入整数|输入小数|输入是否|集合|去重|读取行|随机整数|随机小数|随机选择|随机打乱|完成)(?![\\w一-龥])"
+    },
+    "memberAccess": {
+      "match": "(?<=\\.)\\s*([一-龥\\w]+)",
+      "captures": {
+        "1": {
+          "name": "variable.other.property.zwyy"
+        }
+      }
+    },
+    "operator": {
+      "patterns": [
+        {
+          "name": "keyword.operator.zwyy",
+          "match": "\\*\\*|//|==|!=|<=|>=|\\+=|-=|\\*=|/=|\\+\\+|--|->|\\?\\.|＝＝|！＝|＜＝|＞＝|＋＝|－＝|＊＝|／＝"
+        },
+        {
+          "name": "keyword.operator.assignment.zwyy",
+          "match": "[=＝]"
+        },
+        {
+          "name": "keyword.operator.arithmetic.zwyy",
+          "match": "[-+*/%－＋＊／％]"
+        },
+        {
+          "name": "keyword.operator.comparison.zwyy",
+          "match": "[<>!＜＞！]"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.section.brackets.zwyy",
+          "match": "[【】〈〉]"
+        },
+        {
+          "name": "punctuation.separator.zwyy",
+          "match": "[,，;；:：、。]"
+        },
+        {
+          "name": "punctuation.definition.group.zwyy",
+          "match": "[(){}\\[\\]（）［］]"
+        },
+        {
+          "name": "punctuation.accessor.zwyy",
+          "match": "[.．]"
+        }
+      ]
+    }
+  }
+}

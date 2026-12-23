@@ -1,0 +1,44 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# ---- 幼雅构建产物 ----
+# 与 .zwyy 同名的 .c 是 `构建` 时生成的中间文件（基准/ 下的 .c 是手写的对照代码，不在忽略之列）
+示例/*.c
+tests/基准程序/*.c
+输出/
+dist/
+*.obj
+*.o
+
+# ---- 可执行与压缩包 ----
+*.exe
+*.pdb
+*.zip
+
+# ---- 编辑器与系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- 本地实验残留（不入库）----
+_备份/
+_压*
+_p[0-9]*
+_探*
+_正则*
+临时*
+~$*
+
+# ---- 密钥与私有配置 ----
+*.key
+*.pem
+密钥*
+token*.txt

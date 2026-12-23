@@ -1,0 +1,3124 @@
+# -*- coding: utf-8 -*-
+"""C 后端（v13 重建版）。
+
+把幼雅 AST 直接编成 C，交给 gcc -O2。运行库 C 源码在 `zwyy/运行时C.py`
+（从旧产物里抢救回来的 2359 行），本模块只负责拼装代码。
+
+约定见 `文档/重建笔记.md`：变量 `v_编号` 声明成 C 原生类型；类用
+`struct zyc_k` + 全局方法槽位；`试错` 用 zy_框 + ZY_存，跳出去前先补跑
+「最终」块。
+
+这一版覆盖：变量、显示、算术比较逻辑、如果、循环、遍历、函数、返回、
+列表/字典/元组、取索引、类与构造、抛错/试错。剩下的（枚举、匹配、
+匿名函数、标准库模块）逐步补。
+"""
+
+import os
+import re
+import subprocess
+
+from . import 运行时C as _运行时
+from .图像C import 图像C
+
+运行时C = _运行时.运行时C
+
+重建中 = False
+
+
+class 后端不支持(Exception):
+    """语言里合法、但 C 后端这一版还生成不出来的东西。"""
+
+    def __init__(self, 消息, 提示=""):
+        全文 = 消息 if not 提示 else f"{消息}\n{提示}"
+        super().__init__(全文)
+        self.消息 = 全文
+
+
+编译器候选 = [
+    r"D:\dev\msys64\ucrt64\bin\gcc.exe",
+    r"C:\msys64\ucrt64\bin\gcc.exe",
+    "gcc",
+]
+
+
+def 找编译器():
+    import shutil
+    for 候选 in 编译器候选:
+        if os.sep in 候选 or ":" in 候选:
+            if os.path.isfile(候选):
+                return 候选
+        else:
+            找到 = shutil.which(候选)
+            if 找到:
+                return 找到
+    return None
+
+
+# ---------------------------------------------------------------- 常量表
+
+基础C型 = {
+    "整数": "int64_t",
+    "小数": "double",
+    "文本": "const char *",
+    "布尔": "int",
+    "空": "void",
+}
+
+基础默认 = {"整数": "0", "小数": "0.0", "文本": '""', "布尔": "0"}
+
+值包 = {
+    "整数": "zy_值整({})",
+    "小数": "zy_值小({})",
+    "文本": "zy_值文({})",
+    "布尔": "zy_值布({})",
+    "集合": "zy_值集合({})",
+}
+
+值取 = {
+    "整数": "zy_整值({})",
+    "小数": "zy_小值({})",
+    "文本": "zy_文值({})",
+    "布尔": "zy_布值({})",
+}
+
+文转 = {
+    "文本": "{}",
+    "整数": "zy_整文本({})",
+    "小数": "zy_小数文本({})",
+    "布尔": "zy_布尔文本({})",
+}
+
+
+def C串(文本):
+    """幼雅字符串 -> C 字面量。"""
+    出 = []
+    for 字 in 文本:
+        if 字 == "\\":
+            出.append("\\\\")
+        elif 字 == '"':
+            出.append('\\"')
+        elif 字 == "\n":
+            出.append("\\n")
+        elif 字 == "\t":
+            出.append("\\t")
+        elif 字 == "\r":
+            出.append("\\r")
+        else:
+            出.append(字)
+    return '"' + "".join(出) + '"'
+
+
+def _有返回值(体):
+    """方法体里有没有 `返回 值`（不带返回类型时用来推 任意）。"""
+    for s in 体:
+        if s.种类 == "返回" and getattr(s, "值", None) is not None:
+            return True
+        for 字段 in ("体", "否则"):
+            内 = getattr(s, 字段, None)
+            if isinstance(内, list) and 内 and _有返回值(内):
+                return True
+        for 分支 in getattr(s, "分支", []) or []:
+            条件, 体2 = 分支[0], 分支[1]
+            if isinstance(体2, list) and 体2 and _有返回值(体2):
+                return True
+        for 字段 in ("处理", "最终"):
+            块 = getattr(s, 字段, None)
+            if isinstance(块, list) and 块:
+                for 项 in 块:
+                    if isinstance(项, tuple) and len(项) >= 3 and isinstance(项[2], list):
+                        if _有返回值(项[2]):
+                            return True
+                if 字段 == "最终" and _有返回值(块):
+                    return True
+    return False
+
+
+def _自身字段(体, 参数型):
+    """扫 `自身.X = …`，给类补出没声明的字段。"""
+    出 = []
+    for s in 体:
+        if s.种类 == "赋值":
+            目标 = s.目标
+            if (目标.种类 == "取成员" and 目标.对象.种类 == "标识符"
+                    and 目标.对象.名 == "自身"):
+                值 = s.值
+                型 = "任意"
+                if 值.种类 == "标识符" and 值.名 in 参数型:
+                    型 = 参数型[值.名]
+                elif 值.种类 == "常量":
+                    样 = 值.值
+                    if isinstance(样, bool):
+                        型 = "布尔"
+                    elif isinstance(样, int):
+                        型 = "整数"
+                    elif isinstance(样, float):
+                        型 = "小数"
+                    elif isinstance(样, str):
+                        型 = "文本"
+                出.append((目标.名, 型))
+        for 字段 in ("体", "否则"):
+            内 = getattr(s, 字段, None)
+            if isinstance(内, list):
+                出.extend(_自身字段(内, 参数型))
+        for 分支 in getattr(s, "分支", []) or []:
+            if isinstance(分支[1], list):
+                出.extend(_自身字段(分支[1], 参数型))
+        for 字段 in ("处理", "最终"):
+            块 = getattr(s, 字段, None)
+            if isinstance(块, list) and 块:
+                for 项 in 块:
+                    if isinstance(项, tuple) and len(项) >= 3 and isinstance(项[2], list):
+                        出.extend(_自身字段(项[2], 参数型))
+                if 字段 == "最终":
+                    出.extend(_自身字段(块, 参数型))
+    return 出
+
+
+def 元素型(型):
+    """`列表<整数>` / `集合<整数>` -> `整数`；裸 `列表` -> 任意。"""
+    if 型 and 型.startswith("集合<"):
+        return 型[3:-1]
+    if not 型 or not 型.startswith("列表<"):
+        return "任意"
+    return 型[3:-1]
+
+
+def 列表型(元素):
+    return f"列表<{元素}>"
+
+
+# ---------------------------------------------------------------- 生成器
+
+
+class 生成器:
+    def __init__(self, 树, 文件="<未知>", 源码=""):
+        self.树 = 树
+        self.文件 = 文件
+        self.源码 = 源码
+
+        self.编号 = 0
+        self.变量 = {}        # 幼雅名 -> [C名, 类型]
+        self.全局 = {}
+        self.函数 = {}        # 名 -> (C名, 返回型, [(参数名, 型)])
+        self.类 = {}          # 名 -> 字典
+        self.协议 = {}        # 名 -> {"方法": {名: (返回, [(参数名, 型)])}}
+        self.方法槽 = {}
+        self.枚举 = {}
+        self.模块 = set()
+        self.从导入 = {}      # 方法名 -> 槽位
+        self.前置 = []
+        self.C码 = []         # `声明 c` 的用户 C 代码（放在最前）
+        self.C导入 = []       # `导入幼雅` 编成的 #define，紧贴 C 码之前
+        self.外部函数 = {}    # `导出幼雅` 的 C 函数：名 -> (C名, 返回, [(参, 型)])
+        self._c块登记过 = set()
+        self.有用户main = False
+        self.函数码 = []
+        self.类码 = []
+        self.收尾栈 = []      # [最终块, 框名, 阶段]
+        self.循环界 = []
+        self.正在收尾 = set()
+        self.返回型 = "空"
+        self.根注册 = []
+        self.闭包码 = []
+        self.闭包号 = 0
+        self.缩进 = 1
+        self.行号模式 = False
+        self.用图像 = False     # 用到 `图像` 才把 C 版实现和 -lz 拼上去
+
+    # -------------------------------------------------- 小工具
+
+    def 新号(self, 前缀="v"):
+        self.编号 += 1
+        return f"{前缀}_{self.编号}"
+
+    def 位置(self, n):
+        名 = os.path.basename(self.文件) if self.文件 else "?"
+        return C串(f"{名}:{n.行}:{n.列}")
+
+    def 备(self, 输出, 文本):
+        输出.append("    " * self.缩进 + 文本)
+
+    # -------------------------------------------------- 类型
+
+    def 注解(self, 节点_):
+        if 节点_ is None:
+            return None
+        if isinstance(节点_, str):
+            文 = 节点_
+        else:
+            名 = getattr(节点_, "名", None)
+            文 = 名 if 名 is not None else getattr(节点_, "值", None)
+        return self.正规型(文)
+
+    def 正规型(self, 文):
+        """把标注里的类名换成 C 后端内部写法「实例:类名」，容器逐层往下换。"""
+        if not 文:
+            return 文
+        if 文.startswith("实例:"):
+            return 文
+        if "<" in 文 and 文.endswith(">"):
+            头, 内 = 文.split("<", 1)
+            内 = 内[:-1]
+            项, 深, 缓 = [], 0, ""
+            for ch in 内:
+                if ch == "<":
+                    深 += 1
+                elif ch == ">":
+                    深 -= 1
+                if ch in ",，" and 深 == 0:
+                    项.append(缓)
+                    缓 = ""
+                    continue
+                缓 += ch
+            项.append(缓)
+            return 头 + "<" + "，".join(self.正规型(x.strip()) for x in 项) + ">"
+        if " 或 " in 文:
+            return " 或 ".join(self.正规型(x.strip()) for x in 文.split(" 或 "))
+        if 文 in self.类:
+            return "实例:" + 文
+        if 文 in self.协议:
+            return "协议:" + 文
+        return 文
+
+    def C型(self, 型):
+        if 型 == "任意":
+            return "zy_值"
+        if 型 == "错误":
+            return "zy_错 *"
+        if 型 in 基础C型:
+            return 基础C型[型]
+        if 型 == "列表" or (型 or "").startswith("列表<"):
+            return "zy_列表 *"
+        if 型 == "字典" or (型 or "").startswith("字典<"):
+            return "zy_字典 *"
+        if 型 == "元组" or (型 or "").startswith("元组<"):
+            return "zy_元组 *"
+        if 型 == "集合" or (型 or "").startswith("集合<"):
+            return "zy_字典 *"
+        if 型 and 型.startswith("实例:"):
+            return f"zyc_{self.类[型[3:]]['编号']} *"
+        if 型 and 型.startswith("协议:"):
+            # 协议值在原生端就是「对象指针」：方法表跟着对象走（zy_头），
+            # 槽位是全局的，所以调用点不需要额外的表指针。
+            return "void *"
+        基 = 型.replace("（带载荷）", "") if 型 else 型
+        if 基 in self.枚举:
+            return f"zy_枚_{self.枚举[基]['编号']}"
+        raise 后端不支持(
+            f"C 后端落不到具体类型「{型}」——给变量加标注，比如 `x：整数 = …`")
+
+    def 式型(self, n):
+        种 = n.种类
+        if 种 == "常量":
+            值 = n.值
+            if 值 is None:
+                return "空"
+            if 值 is True or 值 is False:
+                return "布尔"
+            if isinstance(值, int):
+                return "整数"
+            if isinstance(值, float):
+                return "小数"
+            if isinstance(值, str):
+                return "文本"
+            return "任意"
+        if 种 == "文本":
+            return "文本"
+        if 种 == "标识符":
+            if n.名 in self.类:
+                return "实例:" + n.名
+            if n.名 in self.模块:
+                return "模块"
+            if n.名 in self.枚举:
+                return n.名
+            变 = self.变量.get(n.名) or self.全局.get(n.名)
+            if 变 is None:
+                raise 后端不支持(f"`{n.名}` 没声明过（先赋值再用）")
+            return 变[1]
+        if 种 == "一元":
+            if n.op in ("非", "!", "not"):
+                return "布尔"
+            return self.式型(n.操作数)
+        if 种 == "二元":
+            return self._二元型(n)
+        if 种 == "条件表达式":
+            return self.式型(n.真)
+        if 种 == "调用":
+            return self._调用型(n)
+        if 种 == "取成员":
+            return self._成员型(n)
+        if 种 == "取索引":
+            基 = self.式型(n.对象)
+            if 基 == "文本":
+                return "文本"
+            if 基.startswith("列表<"):
+                return 元素型(基)
+            if 基.startswith("字典<"):
+                内 = 基[3:-1].replace(",", "，")
+                return 内.split("，")[-1].strip()
+            return "任意"
+        if 种 == "切片":
+            基 = self.式型(n.对象)
+            return 基 if 基 in ("文本", "列表") else 基
+        if 种 == "列表":
+            型们 = [self.式型(x) for x in n.元素]
+            同 = 型们[0] if 型们 and all(t == 型们[0] for t in 型们) else "任意"
+            return 列表型(同)
+        if 种 == "元组":
+            型们 = [self.式型(x) for x in n.元素]
+            同 = 型们[0] if 型们 and all(t == 型们[0] for t in 型们) else "任意"
+            if 同 != "任意":
+                return "元组<" + "，".join(型们) + ">"
+            return "元组"
+        if 种 == "字典":
+            if not n.对:
+                return "字典"
+            键型们 = [self.式型(k) for k, _ in n.对]
+            值型们 = [self.式型(v) for _, v in n.对]
+            键 = 键型们[0] if all(t == 键型们[0] for t in 键型们) else "任意"
+            值 = 值型们[0] if all(t == 值型们[0] for t in 值型们) else "任意"
+            return f"字典<{键}，{值}>"
+        return "任意"
+
+    def _二元型(self, n):
+        算 = n.op
+        左型 = self.式型(n.左)
+        右型 = self.式型(n.右)
+        if 算 in ("==", "!=", "=", "<", ">", "<=", ">=", "≤", "≥", "等于",
+                 "不等于", "小于", "大于", "小于等于", "大于等于"):
+            return "布尔"
+        if 算 in ("与", "且", "并且", "或", "或者", "and", "or"):
+            return "布尔"
+        左 = 左型
+        右 = 右型
+        if 算 in ("+", "＋", "加") and "文本" in (左, 右):
+            return "文本"
+        if 算 in ("+", "＋", "加") and "列表" in (左, 右):
+            return "列表"
+        if "小数" in (左, 右) or 算 in ("/", "÷", "除", "**", "幂"):
+            return "小数"
+        return "整数"
+
+    def _成员型(self, n, 调用=None):
+        if n.对象.种类 == "标识符" and n.对象.名 in self.枚举:
+            枚 = self.枚举[n.对象.名]
+            成员 = 枚["成员"].get(n.名)
+            if 成员 is None:
+                raise 后端不支持(f"枚举 `{n.对象.名}` 里没有 `{n.名}`")
+            return n.对象.名 + ("（带载荷）" if 成员[1] else "")
+        if n.对象.种类 == "标识符" and n.对象.名 in self.模块:
+            实参 = [self.式(a) for a in 调用.参数] if 调用 is not None else []
+            return self.模块成员(n.对象.名, n.名, 实参, 调用)[1]
+        对象型 = self.式型(n.对象)
+        if 对象型.startswith("实例:"):
+            类 = self.类[对象型[3:]]
+            if n.名 == "构造":
+                return "实例:" + 对象型[3:]
+            if n.名 in 类["属性"]:
+                return 类["属性"][n.名]["类型"]
+            if n.名 in 类["字段"]:
+                return 类["字段"][n.名]
+            if n.名 in 类["方法"]:
+                return 类["方法"][n.名][0]
+            return "任意"
+        try:
+            return 内置方法(n.名, "0", 对象型, 调用 or n, self)[1]
+        except Exception:
+            if 调用 is not None:
+                raise
+            return "任意"
+
+    def _调用型(self, n):
+        目标 = n.目标
+        if 目标.种类 == "标识符":
+            名 = 目标.名
+            if 名 in self.从导入:
+                实参 = [self.式(a) for a in n.参数]
+                return self.模块成员(self.从导入[名], 名, 实参, n)[1]
+            if 名 in self.函数:
+                return self.函数[名][1]
+            if 名 in self.类:
+                return "实例:" + 名
+            return 内置返回型(名, n, self)
+        if 目标.种类 == "取成员":
+            return self._成员型(目标, n)
+        return "任意"
+
+    # -------------------------------------------------- 变量
+
+    def 声明(self, 名, 型, 全局=False, 输出=None):
+        已有 = self.变量.get(名) or self.全局.get(名)
+        if 已有:
+            return 已有[0]
+        C名 = self.新号()
+        C型 = self.C型(型)
+        if 全局:
+            self.全局[名] = [C名, 型]
+            self.前置.append(f"static {C型} {C名};   /* {名} */")
+            self.根注册.append(f"    zy_根(&{C名}, sizeof {C名});")
+        else:
+            self.变量[名] = [C名, 型]
+            if 输出 is not None:
+                self.备(输出, f"{C型} {C名};   /* {名} */")
+        return C名
+
+    def 找名(self, 名, n=None):
+        变 = self.变量.get(名) or self.全局.get(名)
+        if 变 is None:
+            当前 = getattr(self, "当前类", None)
+            if 当前 is not None and 名 in 当前["字段"]:
+                i = 当前["编号"]
+                return (f"((zyc_{i} *)(自己))->f{当前['序'][名]}", 当前["字段"][名])
+        if 变 is None:
+            raise 后端不支持(
+                f"`{名}` 在 C 后端里没声明（先用它赋值，或写成 `{名}：整数 = …`）")
+        return 变
+
+    # -------------------------------------------------- 顶层整理
+
+    def 生成(self):
+        语句们 = self.树.语句
+
+        for n in 语句们:
+            if n.种类 == "导入":
+                self.模块.add(n.模块)
+            elif n.种类 == "从导入":
+                self.模块.add(n.模块)
+                for 项 in n.名字:
+                    名 = 项[0] if isinstance(项, (tuple, list)) else 项
+                    self.从导入[名] = n.模块
+        for n in 语句们:
+            if n.种类 == "枚举":
+                self._收枚举(n)
+        协议们 = [n for n in 语句们 if n.种类 == "协议"]
+        for n in 协议们:          # 先登记名字，协议之间可以随便先后
+            self.协议[n.名] = {"方法": {}}
+        for n in 协议们:
+            self._收协议(n)
+        for n in 语句们:
+            if n.种类 == "类":
+                self._收类(n)
+        self._核对协议()
+        槽 = 0
+        for 类 in self.类.values():
+            for 方法名 in 类["方法"]:
+                if 方法名 in ("构造",) or 方法名 in self.方法槽:
+                    continue
+                self.方法槽[方法名] = 槽
+                槽 += 1
+        for 协 in self.协议.values():   # 协议里声明过的方法也要占一个槽
+            for 方法名 in 协["方法"]:
+                if 方法名 in ("构造",) or 方法名 in self.方法槽:
+                    continue
+                self.方法槽[方法名] = 槽
+                槽 += 1
+
+        for n in 语句们:
+            if n.种类 == "定义":
+                self._收函数(n)
+        for n in 语句们:
+            if n.种类 == "赋值":
+                目标 = n.目标
+                if 目标.种类 == "标识符":
+                    self.声明(目标.名, self.式型(n.值), 全局=True)
+            elif n.种类 == "常量定义":
+                self.声明(n.名, self.注解(n.类型) or self.式型(n.值), 全局=True)
+
+        for n in 语句们:          # c 块的桥指令先登记，主体里就能调 C 函数
+            if n.种类 == "c块":
+                self._c块登记(n)
+
+        主体 = []
+        self.缩进 = 1
+        待 = [n for n in 语句们
+              if n.种类 not in ("类", "定义", "协议", "导出", "导入",
+                              "从导入", "枚举", "c块")]
+        self._预声明(待, 主体)
+        for n in 待:
+            主体.extend(self.语句(n, 顶层=True))
+
+        for n in 语句们:
+            if n.种类 == "c块":
+                self.语句(n, 顶层=True)
+
+        for n in 语句们:
+            if n.种类 == "定义":
+                self._生成函数(n)
+        self._生成类()
+
+        原型 = []
+        for C名, 返回, 参数表, _ in self.函数.values():
+            参型 = ", ".join(self.C型(型) for _, 型 in 参数表) or "void"
+            原型.append(f"static {self.C型(返回)} {C名}({参型});")
+
+        出 = [运行时C, ""]
+        出.append(辅助C)
+        出.append(闭包辅助C)
+        if self.用图像:
+            出.append(图像C)
+        出.extend(self._类前置())   # 结构体要先有，实例类型的全局变量才声明得出
+        出.extend(self.前置)        # 全局变量先落地，`导入幼雅` 才 #define 得到
+        出.extend(self.C导入)
+        出.extend(self.C码)
+        出.extend(原型)
+        出.extend(self.闭包码)
+        出.append("")
+        出.extend(self.类码)
+        出.extend(self.函数码)
+        出.append("")
+        if self.有用户main:
+            if 主体:
+                raise 后端不支持(
+                    "`c` 块里写了 `main`，幼雅这边也还有顶层语句，两个入口抢着当 main",
+                    "二选一：要么把 C 里的 main 改名（比如 `int zwyy_c_main(void)`，"
+                    "再在幼雅里用 `外部 定义` 调它），"
+                    "要么 C 块里不要写 main、只写普通函数让幼雅调用")
+            return "\n".join(出) + "\n"
+        出.append("int main(int argc, char **argv) {")
+        出.append("#ifdef _WIN32")
+        出.append("    SetConsoleOutputCP(65001);")
+        出.append("#endif")
+        出.append("    zy_参数存(argc, argv);")
+        出.append("    zy_文件 = " + C串(os.path.basename(self.文件) if self.文件 else "?") + ";")
+        出.append("    zy_随机种();")
+        出.append("    zy_初始化((char *)&argc);")
+        出.extend(self.根注册)
+        if self.类:
+            出.append("    zyc_注册();")
+        出.extend(主体)
+        出.append("    return 0;")
+        出.append("}")
+        return "\n".join(出) + "\n"
+
+    # -------------------------------------------------- 函数
+
+    def _收函数(self, n):
+        参数表 = []
+        for 参 in n.参数:
+            型 = self.注解(参.get("类型"))
+            if 型 is None:
+                raise 后端不支持(
+                    f"函数 `{n.名}` 的参数 `{参['名']}` 要写类型：`{参['名']}：整数`")
+            参数表.append((参["名"], 型))
+        返回 = self.注解(n.返回类型) or "空"
+        C名 = f"zf_{n.名}"
+        self.函数[n.名] = (C名, 返回, 参数表, n)
+
+    def _生成函数(self, n):
+        C名, 返回, 参数表, _ = self.函数[n.名]
+        参码 = []
+        for 名, 型 in 参数表:
+            参码.append(f"{self.C型(型)} {self.新号()}")
+        签名 = f"static {self.C型(返回)} {C名}({', '.join(参码) if 参码 else 'void'})"
+        体 = []
+        旧变, 旧返, 旧缩 = dict(self.变量), self.返回型, self.缩进
+        旧槽, 旧界 = list(self.收尾栈), list(self.循环界)
+        self.变量 = {}
+        self.返回型 = 返回
+        self.缩进 = 1
+        self.收尾栈, self.循环界 = [], []
+        声明行 = []
+        for 序, (名, 型) in enumerate(参数表):
+            C参 = 参码[序].split()[-1]
+            self.变量[名] = [C参, 型]
+        self._预声明(n.体, 声明行)
+        行 = list(声明行)
+        for s in n.体:
+            行.extend(self.语句(s))
+        行.insert(0, "    " + f"zy_入栈({C串(n.名)});")
+        行.append("    zy_出栈();")
+        if 返回 != "空":
+            行.append("    " + f"return {基础默认.get(返回, '0')};")
+        体 = 行
+        self.变量, self.返回型, self.缩进 = 旧变, 旧返, 旧缩
+        self.收尾栈, self.循环界 = 旧槽, 旧界
+        self.函数码.append(签名 + " {")
+        self.函数码.extend(体)
+        self.函数码.append("}")
+        self.函数码.append("")
+
+    def _预声明(self, 语句们, 行):
+        """把块内的局部变量集中声明在块入口。"""
+        for s in 语句们:
+            self._预声明一(s, 行)
+
+    def _预声明一(self, s, 行):
+        种 = s.种类
+        if 种 == "赋值" and s.目标.种类 == "标识符":
+            if s.运算符 == "=":
+                self.声明(s.目标.名, self.式型(s.值), 输出=行)
+        elif 种 == "赋值标注":
+            self.声明(s.名, self.注解(s.类型), 输出=行)
+        elif 种 == "常量定义":
+            self.声明(s.名, self.注解(s.类型) or self.式型(s.值), 输出=行)
+        elif 种 == "解构赋值":
+            for 目标 in s.目标:
+                if 目标.种类 == "标识符":
+                    self.声明(目标.名, "整数", 输出=行)
+        elif 种 == "如果":
+            for _, 体 in s.分支:
+                self._预声明(体, 行)
+            if s.否则:
+                self._预声明(s.否则, 行)
+        elif 种 in ("循环", "延迟"):
+            self._预声明(s.体, 行)
+        elif 种 == "遍历":
+            被遍历 = self.式型(s.可迭代)
+            if 被遍历.startswith("实例:"):
+                类信息 = self.类.get(被遍历[3:])
+                方法 = None
+                if 类信息 is not None:
+                    for 试 in ("每个", "迭代"):
+                        if 试 in 类信息["方法"]:
+                            方法 = 类信息["方法"][试]
+                            break
+                if 方法 is None:
+                    raise 后端不支持(
+                        f"类 `{被遍历[3:]}` 没有 `每个()` 方法，"
+                        "C 后端不会遍历它")
+                元素 = 元素型(方法[0])
+            elif 被遍历.startswith("字典"):
+                内 = (被遍历[3:-1] if 被遍历.startswith("字典<")
+                      else "").replace(",", "，")
+                元素 = 内.split("，")[0].strip() if "，" in 内 else "任意"
+            else:
+                元素 = 元素型(被遍历)
+            if 元素 == "任意":
+                raise 后端不支持(
+                    f"遍历 `{s.变量}` 的元素类型推不出来，先给列表加标注"
+                    f"（比如 `名单：列表<整数> = […]`）")
+            self.声明(s.变量, 元素, 输出=行)
+            self._预声明(s.体, 行)
+        elif 种 == "试错":
+            self._预声明(s.体, 行)
+            for 项 in s.处理:
+                if 项[1]:
+                    self.声明(项[1], "任意", 输出=行)
+                self._预声明(项[2], 行)
+            if s.最终:
+                self._预声明(s.最终, 行)
+        elif 种 == "串":
+            self._预声明(s.语句, 行)
+
+    # -------------------------------------------------- 语句
+
+    def 语句(self, s, 顶层=False):
+        方法 = getattr(self, "_句_" + s.种类, None)
+        if 方法 is None:
+            raise 后端不支持(f"C 后端还不支持语句 `{s.种类}`")
+        出 = 方法(s, 顶层)
+        行 = getattr(s, "行", 0)
+        if 行 and s.种类 not in ("协议", "函数定义", "类定义", "py块"):
+            # 原生报错也要能指到「第几行」，顺手还能给调试器用
+            return ["    " + f"zy_行 = {行};"] + 出
+        return 出
+
+    def _句_py块(self, s, 顶层=False):
+        raise 后端不支持(
+            "`py` 块只能解释器跑（`幼雅 运行`）。要构建原生程序，"
+            "请把这一段改成幼雅写法；原生端不做“偷偷起 Python”这种事，"
+            "否则同一份 .zwyy 在两边行为就不一致了")
+
+    def _句_串(self, s, 顶层=False):
+        出 = []
+        for x in s.语句:
+            出.extend(self.语句(x, 顶层))
+        return 出
+
+    def _句_协议(self, s, 顶层=False):
+        return []
+
+    def _收协议(self, s):
+        方法 = {}
+        if s.名 in self.类:
+            raise 后端不支持(f"`{s.名}` 既是协议又是类，原生端名字不能撞")
+        for m in s.成员:
+            参数表 = []
+            for 参 in (m.参数 or []):
+                型 = self.注解(参.get("类型"))
+                if 型 is None:
+                    raise 后端不支持(
+                        f"协议 `{s.名}` 的 `{m.名}` 里，参数 `{参['名']}` 要写类型")
+                参数表.append((参["名"], 型))
+            返回 = self.注解(m.返回类型) or "空"
+            方法[m.名] = (返回, 参数表)
+        self.协议[s.名]["方法"] = 方法
+
+    def _核对协议(self):
+        """实现类的方法签名必须和协议逐位一致。
+
+        原生端调用协议成员是「按协议签名强转函数指针」，签名不一致就是
+        未定义行为，所以宁可这里直接拒绝，也不能放过去。
+        """
+        for 协名, 协 in self.协议.items():
+            for 方法名, (返回, 参数表) in 协["方法"].items():
+                for 类名, 类 in self.类.items():
+                    实现 = 类["方法"].get(方法名)
+                    if 实现 is None:
+                        continue
+                    实现返, 实现参表 = 实现[0], 实现[1]
+                    if len(实现参表) != len(参数表):
+                        raise 后端不支持(
+                            f"`{类名}.{方法名}` 的参数个数和协议 `{协名}` 对不上",
+                            f"协议要 {len(参数表)} 个，这里是 {len(实现参表)} 个")
+                    for 序, (参名, 参型) in enumerate(参数表):
+                        if self.C型(实现参表[序][1]) != self.C型(参型):
+                            raise 后端不支持(
+                                f"`{类名}.{方法名}` 的第 {序 + 1} 个参数"
+                                f"和协议 `{协名}` 的写法不一样",
+                                f"协议是「{参型}」，实现是「{实现参表[序][1]}」；"
+                                "原生端要按协议签名调用，两边必须一字不差")
+                    if self.C型(实现返) != self.C型(返回):
+                        raise 后端不支持(
+                            f"`{类名}.{方法名}` 的返回类型和协议 `{协名}` 对不上",
+                            f"协议是「{返回}」，实现是「{实现返}」")
+
+    def _句_c块(self, s, 顶层=False):
+        if not 顶层:
+            raise 后端不支持("`c` 块只能写在文件最外层，函数或类里面不行")
+        self._c块登记(s)
+        源 = (s.源 or "").strip("\n")
+        if not 源.strip():
+            return []
+        self.C码.append("/* ===== 声明 c：用户 C 代码开始 ===== */")
+        self.C码.extend(源.split("\n"))
+        self.C码.append("/* ===== 声明 c：用户 C 代码结束 ===== */")
+        for 行 in 源.split("\n"):
+            码 = 行.split("//")[0]
+            if re.match(r"\s*(?:[A-Za-z_][\w ]*[\s*]+)?main\s*\(", 码):
+                self.有用户main = True
+                break
+        return []
+
+    def _c块登记(self, s):
+        """`导入幼雅` 编成 #define、`导出幼雅` 登记成外部函数/常量。
+
+        在生成主体代码之前先登记一遍，这样后面的幼雅代码能直接调 C 函数；
+        导出常量直接当全局变量用（`找名` 会把它当 C 名字符串用）。
+        """
+        if id(s) in self._c块登记过:
+            return
+        self._c块登记过.add(id(s))
+        导入 = getattr(s, "导入", None)
+        for 名 in (导入 if isinstance(导入, list) else (["全部"] if 导入 else [])):
+            if 名 in ("全局", "全部", "*"):
+                for 全名, 变 in self.全局.items():
+                    self.C导入.append(f"#define {全名} ({变[0]})")
+                continue
+            变 = self.全局.get(名)
+            if 变 is None:
+                raise 后端不支持(
+                    f"`导入幼雅 {名}`：幼雅这边没有叫 `{名}` 的全局变量",
+                    "`导入幼雅` 只能拿文件最外层的变量（函数里的局部变量 C 够不着）")
+            self.C导入.append(f"#define {名} ({变[0]})")
+        for 项 in (getattr(s, "导出", None) or []):
+            if getattr(项, "函数", False):
+                参数表 = []
+                for p in 项.参数:
+                    型 = self.注解(p.get("类型"))
+                    if 型 is None:
+                        raise 后端不支持(
+                            f"`导出幼雅 {项.名}` 的参数 `{p['名']}` 要写类型",
+                            "照幼雅函数写：`导出幼雅 加法（甲：整数，乙：整数）-> 整数`")
+                    参数表.append((p["名"], 型))
+                返回 = self.注解(项.返回类型) or "空"
+                self.外部函数[项.名] = (项.C名, 返回, 参数表)
+            else:
+                型 = self.注解(项.类型) or "任意"
+                if 项.名 in self.全局:
+                    raise 后端不支持(f"`导出幼雅 {项.名}` 和幼雅里的同名变量撞了")
+                self.全局[项.名] = [项.C名, 型]
+
+    def _句_导出(self, s, 顶层=False):
+        return []
+
+    def _句_导入(self, s, 顶层=False):
+        self.模块.add(s.模块)
+        return []
+
+    def _句_从导入(self, s, 顶层=False):
+        self.模块.add(s.模块)
+        for 名 in s.名字:
+            self.从导入[名] = s.模块
+        return []
+
+    def _句_常量定义(self, s, 顶层=False):
+        代码, 型 = self.式(s.值)
+        C名 = self.声明(s.名, self.注解(s.类型) or 型, 全局=顶层)
+        左型 = (self.全局.get(s.名) or self.变量.get(s.名))[1]
+        return [f"    {C名} = {self.到型(代码, 型, 左型)};"]
+
+    def _句_显示(self, s, 顶层=False):
+        出 = []
+        if s.值 is None:
+            出.append("    printf(\"%s\\n\", \"\");")
+            return 出
+        代码, 型 = self.式(s.值)
+        值 = self.到值(代码, 型)
+        出.append("    { const char *zy_t = zy_值显文(" + 值 + ");")
+        出.append("      printf(\"%s\\n\", zy_t); free((void *)zy_t); }")
+        return 出
+
+    def _句_产出(self, s, 顶层=False):
+        raise 后端不支持(
+            "`产出`（生成器）只能在解释器里跑，C 后端做不了挂起/恢复",
+            "要协程/生成器就用解释器跑：`幼雅.py 运行 文件.zwyy`")
+
+    def _句_帮助(self, s, 顶层=False):
+        """`帮助 名` 在原生端也一样：打同一份说明（编译期就把文本定死）。"""
+        from . import 帮助 as _帮助
+        if s.目标 is None:
+            文 = _帮助.总览.rstrip("\n")
+        else:
+            文 = _帮助.渲染全部(s.目标)
+        出 = []
+        for 行文 in 文.split("\n"):
+            出.append('    printf("%s\\n", ' + C串(行文) + ");")
+        return 出
+
+    def _句_断言(self, s, 顶层=False):
+        条, _ = self.式(s.条件)
+        if s.消息 is not None:
+            消息, _ = self.式(s.消息)
+        else:
+            消息 = C串("断言失败")
+        return ["    zy_断言(" + 条 + ", " + 消息 + ");"]
+
+    def _句_表达式语句(self, s, 顶层=False):
+        代码, _ = self.式(s.值)
+        return ["    (void)(" + 代码 + ");"]
+
+    def _句_赋值(self, s, 顶层=False):
+        if getattr(s.值, "种类", None) == "匿名函数":
+            raise 后端不支持(
+                "C 后端不保存函数值——`函数(...)` 只能直接写在 "
+                "`映射 / 筛选 / 归约 / 排序` 的参数里")
+        目标 = s.目标
+        代码, 型 = self.式(s.值)
+        算 = getattr(s, "运算符", "=") or "="
+        if 算 not in ("=", "＝", ""):
+            旧码, 旧型 = self.式(目标)
+            代码, 型 = self.二元式(算[:-1], 旧码, 旧型, 代码, 型)
+        if 目标.种类 == "标识符":
+            C名 = self.声明(目标.名, 型, 全局=顶层) if 顶层 else self.找名(目标.名)[0]
+            左型 = (self.全局.get(目标.名) or self.变量.get(目标.名))[1]
+            if 左型 == "任意":
+                return [f"    {C名} = {self.到值(代码, 型)};"]
+            右 = self.到型(代码, 型, 左型)
+            return [f"    {C名} = {右};"]
+        if 目标.种类 == "取索引":
+            对象, 对象型 = self.式(目标.对象)
+            索引, _ = self.式(目标.索引)
+            if 对象型.startswith("列表"):
+                return [f"    zy_列表设({对象}, {索引}, {self.到值(代码, 型)});"]
+            if 对象型.startswith("字典"):
+                键, 键型 = self.式(目标.索引)
+                return [f"    zy_字典增({对象}, {self.到值(键, 键型)}, "
+                        f"{self.到值(代码, 型)});"]
+        if 目标.种类 == "取成员":
+            对象, 对象型 = self.式(目标.对象)
+            if 对象型.startswith("实例:"):
+                类 = self.类[对象型[3:]]
+                if 目标.名 in 类["属性"]:
+                    信息 = 类["属性"][目标.名]
+                    if 信息["设"] is None:
+                        raise 后端不支持(f"属性 `{目标.名}` 是只读的，写不进去")
+                    右 = self.到型(代码, 型, 信息["类型"])
+                    return [f"    zyc_{信息['编号']}_s_{目标.名}("
+                            f"(zyc_{信息['编号']} *)({对象}), {右});"]
+                if 目标.名 in 类["字段"]:
+                    序 = 类["序"][目标.名]
+                    右 = self.到型(代码, 型, 类["字段"][目标.名])
+                    return [f"    (({对象})->f{序}) = {右};"]
+        raise 后端不支持("C 后端还不支持这种赋值目标")
+
+    def _句_赋值标注(self, s, 顶层=False):
+        型 = self.注解(s.类型)
+        代码, 值型 = self.式(s.值)
+        if 顶层:
+            C名 = self.声明(s.名, 型, 全局=True)
+        else:
+            C名 = self.找名(s.名)[0]
+        左型 = (self.全局.get(s.名) or self.变量.get(s.名))[1]
+        右 = self.到型(代码, 值型, 左型)
+        return [f"    {C名} = {右};"]
+
+    def _句_自增(self, s, 顶层=False):
+        if s.目标.种类 == "标识符":
+            变 = self.找名(s.目标.名)
+            return [f"    {变[0]} += {s.增量};"]
+        if s.目标.种类 == "取成员":
+            对象, 对象型 = self.式(s.目标.对象)
+            if 对象型.startswith("实例:"):
+                类 = self.类[对象型[3:]]
+                if s.目标.名 in 类["字段"]:
+                    return [f"    (({对象})->f{类['序'][s.目标.名]}) += {s.增量};"]
+                if s.目标.名 in 类["属性"]:
+                    信息 = 类["属性"][s.目标.名]
+                    if 信息["设"] is None:
+                        raise 后端不支持(f"属性 `{s.目标.名}` 是只读的，改不了")
+                    i = 信息["编号"]
+                    读 = f"zyc_{i}_p_{s.目标.名}((zyc_{i} *)({对象}))"
+                    return [f"    zyc_{i}_s_{s.目标.名}((zyc_{i} *)({对象}), "
+                            f"{读} + {s.增量});"]
+        raise 后端不支持("这种自增目标 C 后端还不支持")
+
+    def _句_解构赋值(self, s, 顶层=False):
+        代码, 型 = self.式(s.值)
+        出 = []
+        临 = self.新号("d")
+        出.append(f"    zy_列表 *{临} = (zy_列表 *)({self.到值(代码, 型)}.l);")
+        for i, 目标 in enumerate(s.目标):
+            C名 = self.声明(目标.名, "任意", 全局=顶层) if 顶层 else self.找名(目标.名)[0]
+            出.append(f"    {C名} = zy_整值(zy_列表取({临}, {i}));")
+        return 出
+
+    def _句_如果(self, s, 顶层=False):
+        出 = []
+        for i, (条件, 体) in enumerate(s.分支):
+            条, _ = self.式(条件)
+            出.append(("    if (" if i == 0 else "    else if (") + 条 + ") {")
+            self.缩进 += 1
+            出.extend(self.结构块(体))
+            self.缩进 -= 1
+            出.append("    }")
+        if s.否则 is not None:
+            出[-1] = 出[-1] + " else {"
+            self.缩进 += 1
+            出.extend(self.结构块(s.否则))
+            self.缩进 -= 1
+            出.append("    }")
+        return 出
+
+    def _句_循环(self, s, 顶层=False):
+        出 = []
+        if s.条件 is None:
+            出.append("    while (1) {")
+        else:
+            条, _ = self.式(s.条件)
+            出.append("    while (" + 条 + ") {")
+        self.缩进 += 1
+        self.循环界.append(len(self.收尾栈))
+        try:
+            出.extend(self.结构块(s.体))
+        finally:
+            self.循环界.pop()
+        self.缩进 -= 1
+        出.append("    }")
+        return 出
+
+    def _句_遍历(self, s, 顶层=False):
+        对象, 对象型 = self.式(s.可迭代)
+        出 = []
+        变 = self.找名(s.变量)
+        临 = self.新号("i")
+        列表临 = self.新号("l")
+        if 对象型 in ("列表",) or 对象型.startswith("列表<"):
+            出.append(f"    zy_列表 *{列表临} = {对象};")
+        elif 对象型 == "字典" or 对象型.startswith("字典<"):
+            出.append(f"    zy_列表 *{列表临} = zy_字典键({对象});")
+        elif 对象型 == "文本":
+            出.append(f"    zy_列表 *{列表临} = zy_文拆字({对象});")
+        elif 对象型 == "集合" or 对象型.startswith("集合<"):
+            出.append(f"    zy_列表 *{列表临} = zy_集合列({对象});")
+        elif 对象型.startswith("实例:"):
+            类 = self.类[对象型[3:]]
+            方法 = None
+            调名 = None
+            for 试 in ("每个", "迭代"):
+                if 试 in 类["方法"]:
+                    方法 = 类["方法"][试]
+                    调名 = 试
+                    break
+            if 方法 is None:
+                raise 后端不支持(
+                    f"类 `{对象型[3:]}` 没有 `每个()` 方法，C 后端不会遍历它")
+            返回, 参数表 = 方法[0], 方法[1]
+            if 参数表:
+                raise 后端不支持(f"`{调名}()` 不能带参数：`遍历` 只调它一次")
+            指针 = f"{self.C型(返回)} (*)(void *)"
+            调用 = (f"(({指针})((zy_头 *)({对象}))->类型->方法"
+                    f"[{self.方法槽[调名]}])((void *)({对象}))")
+            if 返回 in ("列表",) or 返回.startswith("列表<"):
+                出.append(f"    zy_列表 *{列表临} = {调用};")
+            elif 返回 == "字典" or 返回.startswith("字典<"):
+                出.append(f"    zy_列表 *{列表临} = zy_字典键({调用});")
+            elif 返回 == "文本":
+                出.append(f"    zy_列表 *{列表临} = zy_文拆字({调用});")
+            elif 返回 == "集合" or 返回.startswith("集合<"):
+                出.append(f"    zy_列表 *{列表临} = zy_集合列({调用});")
+            else:
+                raise 后端不支持(
+                    f"`{对象型[3:]}.{调名}()` 返回「{返回}」，"
+                    "C 后端只能遍历列表/字典/集合/文本")
+        else:
+            raise 后端不支持(f"C 后端不会遍历「{对象型}」")
+        出.append(f"    for (int64_t {临} = 0; {临} < {列表临}->n; {临}++) {{")
+        self.缩进 += 1
+        元素 = f"zy_列表取({列表临}, {临})"
+        出.append("    " + f"{变[0]} = {self.取值到型(元素, 变[1])};")
+        self.循环界.append(len(self.收尾栈))
+        try:
+            出.extend(self.结构块(s.体))
+        finally:
+            self.循环界.pop()
+        self.缩进 -= 1
+        出.append("    }")
+        return 出
+
+    def _句_匹配(self, s, 顶层=False):
+        目标码, 目标型 = self.式(s.目标)
+        临 = self.新号("mm")
+        补 = "    " * self.缩进
+        出 = [f"{补}{{ /* 匹配 */"]
+        if 目标型 in self.枚举:
+            枚 = self.枚举[目标型]
+            出.append(f"{补}zy_枚_{枚['编号']} {临} = {目标码};")
+            条件们 = []
+            for 模式, 体 in s.分支:
+                标 = None
+                绑名 = None
+                绑型 = None
+                if 模式.种类 == "枚举模式":
+                    成员 = 枚["成员"].get(模式.成员)
+                    if 成员 is None:
+                        raise 后端不支持(
+                            f"枚举 `{目标型}` 里没有 `{模式.成员}`")
+                    标 = 成员[0]
+                    if 模式.绑定:
+                        绑名 = 模式.绑定[0]
+                        绑型 = 成员[2][0][1] if 成员[2] else "任意"
+                if 标 is None:
+                    raise 后端不支持(
+                        f"`情形` 要用枚举 `{目标型}` 的成员")
+                出.append(f"{补}if ({临}.标签 == {标}) {{ /* 情形 */")
+                旧变 = dict(self.变量)
+                if 绑名:
+                    出.append(补 + "    " + f"{self.C型(绑型)} {self.声明(绑名, 绑型)} "
+                              f"= {self.取值到型(f'{临}.载荷', 绑型)};")
+                self.缩进 += 1
+                出.extend(self.结构块(体))
+                self.缩进 -= 1
+                self.变量 = 旧变
+                出.append("    } else")
+            出.append("    {")
+            if s.否则:
+                self.缩进 += 1
+                出.extend(self.结构块(s.否则))
+                self.缩进 -= 1
+            出.append("    }")
+            出.append("    }")
+            return 出
+
+        for i, (模式, 体) in enumerate(s.分支):
+            if 模式.种类 == "字面模式":
+                模码, 模型 = self.式(模式.值)
+            elif 模式.种类 == "枚举模式":
+                raise 后端不支持("`情形` 写的是枚举成员，但 `匹配` 的对象不是枚举")
+            else:
+                模码, 模型 = self.式(模式)
+            判 = self.等值(目标码, 目标型, 模码, 模型)
+            前 = "    if (" if i == 0 else "    else if ("
+            出.append(前 + 判 + ") {")
+            self.缩进 += 1
+            出.extend(self.结构块(体))
+            self.缩进 -= 1
+            出.append("    }")
+        出.append("    else {")
+        if s.否则:
+            self.缩进 += 1
+            出.extend(self.结构块(s.否则))
+            self.缩进 -= 1
+        出.append("    }")
+        出.append("    }")
+        return 出
+
+    def _句_构建(self, s, 顶层=False):
+        缓 = self.新号("zb")
+        出 = [f"    zy_缓 {缓} = zy_新缓();"]
+        旧 = getattr(self, "写入缓冲", None)
+        self.写入缓冲 = 缓
+        try:
+            self.缩进 += 1
+            体 = self.结构块(s.体)
+            self.缩进 -= 1
+        finally:
+            self.写入缓冲 = 旧
+        出.extend(体)
+        C名 = self.声明(s.名, "文本", 全局=顶层)
+        出.append(f"    {C名} = zy_缓取(&{缓});")
+        return 出
+
+    def _句_写入(self, s, 顶层=False):
+        缓 = getattr(self, "写入缓冲", None)
+        if 缓 is None:
+            raise 后端不支持("`写入` 只能写在 `构建` 块里")
+        代码, 型 = self.式(s.值)
+        return [f"    zy_缓写(&{缓}, {self.到文(代码, 型)});"]
+
+    def _句_延迟(self, s, 顶层=False):
+        出 = []
+        for x in s.体:
+            出.extend(self.语句(x, 顶层))
+        return 出
+
+    def _句_返回(self, s, 顶层=False):
+        if s.值 is None or self.返回型 == "空":
+            尾 = ["    zy_出栈();", "    return;"]
+            return self.收尾() + 尾
+        代码, 型 = self.式(s.值)
+        if self.返回型 == "任意":
+            值 = self.到值(代码, 型)
+        else:
+            值 = self.到型(代码, 型, self.返回型)
+        # 先把返回值算出来、存进临时量，再出栈：这样表达式里出错时栈还是满的
+        号 = self.新号("R")
+        尾 = [
+            "    { " + f"{self.C型(self.返回型)} {号} = {值};",
+            f"      zy_出栈();",
+            f"      return {号}; }}",
+        ]
+        return self.收尾() + 尾
+
+    def _句_完成(self, s, 顶层=False):
+        return ["    return 0;"]
+
+    def _句_跳出(self, s, 顶层=False):
+        界 = self.循环界[-1] if self.循环界 else 0
+        return self.收尾(界) + ["    break;"]
+
+    def _句_继续(self, s, 顶层=False):
+        界 = self.循环界[-1] if self.循环界 else 0
+        return self.收尾(界) + ["    continue;"]
+
+    def _句_抛出(self, s, 顶层=False):
+        代码, 型 = self.式(s.值)
+        k = self.新号("E")
+        if 型 == "文本":
+            造 = f"zy_新错({代码}, \"用户错误\", {self.位置(s)})"
+            段 = [f"    {{ zy_错 {k} = {造};", f"      zy_抛(&{k}); }}"]
+        else:
+            段 = [f"    zy_抛({代码});"]
+        return self.收尾(0, 只处理=True) + 段
+
+    def _句_重抛(self, s, 顶层=False):
+        return self.收尾(0, 只处理=True) + ["    zy_抛(&zy_错误);"]
+
+    def _句_试错(self, s, 顶层=False):
+        k = self.新号()
+        框 = f"_zy_f{k}"
+        错 = f"_zy_e{k}"
+        待 = f"_zy_p{k}"
+        局 = f"_zy_ec{k}"
+        出 = ["    { /* 试错 */",
+              f"    int {错} = 0;",
+              f"    zy_错 *{待} = 0;",
+              f"    zy_错 {局};",
+              f"    zy_框 *{框} = zy_框压();",
+              f"    if (ZY_存({框}) == 0) {{"]
+        层 = len(self.收尾栈)
+        self.收尾栈.append([s.最终, 框, "体"])
+        self.缩进 += 1
+        try:
+            出.extend(self.结构块(s.体))
+        finally:
+            self.缩进 -= 1
+            self.收尾栈[层][1] = None
+            self.收尾栈[层][2] = "处理"
+        出.append(f"        zy_框弹({框});")
+        出.append("    } else {")
+        出.append(f"        {错} = 1; zy_框弹({框});")
+        出.append("    }")
+        if s.处理:
+            出.append(f"    if ({错}) {{")
+            出.append(f"        {局} = zy_错误;")
+            for i, 项 in enumerate(s.处理):
+                类名, 变量名, 体 = 项[0], 项[1], 项[2]
+                前 = "        if (" if i == 0 else "        else if ("
+                判 = "1" if not 类名 or 类名 in ("错误", "任意") else f"zy_错误是({C串(类名)})"
+                出.append(前 + 判 + ") {")
+                旧变 = dict(self.变量)
+                if 变量名:
+                    临 = self.新号()
+                    出.append(f"            zy_错 *{临} = &{局};")
+                    self.变量[变量名] = [临, "错误"]
+                self.缩进 += 2
+                出.extend(self.结构块(体))
+                self.缩进 -= 2
+                self.变量 = 旧变
+                出.append("        }")
+            出.append("        else { " + f"{待} = &{局};" + " }")
+            出.append("    }")
+        else:
+            出.append(f"    if ({错}) {待} = &zy_错误;")
+        if s.最终:
+            self.收尾栈[层][2] = "最终"
+            出.append("    { /* 最终 */")
+            self.缩进 += 1
+            出.extend(self.结构块(s.最终))
+            self.缩进 -= 1
+            出.append("    }")
+        出.append(f"    if ({待}) zy_抛({待});")
+        出.append("    }")
+        self.收尾栈.pop()
+        return 出
+
+    def 结构块(self, 语句们):
+        行 = []
+        self._预声明(语句们, 行)
+        for s in 语句们:
+            行.extend(self.语句(s))
+        return 行
+
+    # -------------------------------------------------- 收尾
+
+    def 收尾(self, 界=0, 只处理=False):
+        出 = []
+        for 层 in range(len(self.收尾栈) - 1, 界 - 1, -1):
+            最终, 框, 阶段 = self.收尾栈[层]
+            if 只处理 and 阶段 != "处理":
+                continue
+            if 层 in self.正在收尾:
+                continue
+            if not 最终:
+                continue
+            self.正在收尾.add(层)
+            try:
+                if 框:
+                    出.append(f"    zy_框弹({框});")
+                出.append("    { /* 最终（跳出去之前补跑） */")
+                self.缩进 += 1
+                出.extend(self.结构块(最终))
+                self.缩进 -= 1
+                出.append("    }")
+            finally:
+                self.正在收尾.discard(层)
+        return 出
+
+    # -------------------------------------------------- 表达式
+
+    def 式(self, e):
+        方法 = getattr(self, "_式_" + e.种类, None)
+        if 方法 is None:
+            raise 后端不支持(f"C 后端还不支持表达式 `{e.种类}`")
+        return 方法(e)
+
+    def _式_常量(self, e):
+        值 = e.值
+        if 值 is None:
+            return "0", "空"
+        if 值 is True:
+            return "1", "布尔"
+        if 值 is False:
+            return "0", "布尔"
+        if isinstance(值, int):
+            return str(值), "整数"
+        if isinstance(值, float):
+            return repr(值), "小数"
+        if isinstance(值, str):
+            return C串(值), "文本"
+        raise 后端不支持("C 后端不认识这个字面量")
+
+    def _式_文本(self, e):
+        段们 = []
+        for 片 in e.片段:
+            if 片[0] == "字面":
+                段们.append(C串(片[1]))
+            else:
+                代码, 型 = self.式(片[1])
+                段们.append(self.格式词(代码, 型,
+                                        片[2] if len(片) > 2 else None))
+        if not 段们:
+            return '""', "文本"
+        if len(段们) == 1:
+            return 段们[0], "文本"
+        出 = 段们[0]
+        for 段 in 段们[1:]:
+            出 = f"zy_拼({出}, {段})"
+        return 出, "文本"
+
+    def 格式词(self, 代码, 型, 格式):
+        if not 格式:
+            return self.到文(代码, 型)
+        小 = 格式.replace(" ", "")
+        if 小 in ("整数", "无小数"):
+            if 型 == "小数":
+                代码 = f"((int64_t)({代码}))"
+                型 = "整数"
+            return self.到文(代码, 型)
+        if 小 in ("两位小数", "两位") or 小 == ".2f":
+            return f"zy_定点((double)({self.到数(代码, 型)}), 2)"
+        if 小 in ("三位小数", "三位") or 小 == ".3f":
+            return f"zy_定点((double)({self.到数(代码, 型)}), 3)"
+        if 小 in ("四位小数", "四位") or 小 == ".4f":
+            return f"zy_定点((double)({self.到数(代码, 型)}), 4)"
+        if 小 == "千分位":
+            if 型 == "小数":
+                return f"zy_千分小({代码})"
+            return f"zy_千分整((int64_t)({self.到数(代码, 型)}))"
+        if 小 in ("百分比", "百分之"):
+            return f"zy_百分比((double)({self.到数(代码, 型)}))"
+        宽 = "".join(ch for ch in 小 if ch.isdigit())
+        文本 = self.到文(代码, 型)
+        if 小.startswith("右对齐") or 小.startswith("右"):
+            return 'zy_文补(' + 文本 + ', ' + (宽 or "0") + ', " ", 1)'
+        if 小.startswith("左对齐") or 小.startswith("左"):
+            return 'zy_文补(' + 文本 + ', ' + (宽 or "0") + ', " ", 0)'
+        raise 后端不支持(f"C 后端还不支持格式词「{格式}」")
+
+    def 到数(self, 代码, 型):
+        if 型 in ("整数", "小数"):
+            return 代码
+        if 型 == "任意":
+            return f"zy_小值({代码})"
+        raise 后端不支持(f"C 后端不会把「{型}」当数字格式化")
+
+    def _式_标识符(self, e):
+        变 = self.找名(e.名)
+        return 变[0], 变[1]
+
+    def _式_一元(self, e):
+        代码, 型 = self.式(e.操作数)
+        if e.op in ("非", "!", "not"):
+            return f"(!({代码}))", "布尔"
+        if e.op in ("-", "－"):
+            if 型 == "小数":
+                return f"(-({代码}))", "小数"
+            if 型 == "任意":
+                return f"zy_值负({代码})", "任意"
+            return f"zy_整反({代码})", "整数"
+        if e.op == "~":
+            if 型 == "整数":
+                return f"(~({代码}))", "整数"
+            if 型 == "任意":
+                return f"zy_整值(~zy_整值({代码}))", "整数"
+            raise 后端不支持(f"`~` 只接受整数，这里是「{型}」")
+        raise 后端不支持(f"C 后端还不支持一元 `{e.op}`")
+
+    def _式_二元(self, e):
+        if e.op in ("是", "不是") and e.右.种类 == "标识符" \
+                and e.右.名 in self.枚举:
+            左型 = self.式型(e.左)
+            对 = "1" if 左型 == e.右.名 else "0"
+            return ("(!" + 对 + ")") if e.op == "不是" else ("(" + 对 + ")"), "布尔"
+        左, 左型 = self.式(e.左)
+        右, 右型 = self.式(e.右)
+        return self.二元式(e.op, 左, 左型, 右, 右型)
+
+    def 二元式(self, 算, 左, 左型, 右, 右型):
+        if 算 in ("与", "且", "并且", "and"):
+            return f"(({左}) && ({右}))", "布尔"
+        if 算 in ("或", "或者", "or"):
+            return f"(({左}) || ({右}))", "布尔"
+        if 算 in ("&", "|"):
+            都是整 = 左型 == "整数" and 右型 == "整数"
+            if 都是整:
+                return f"(({左}) {算} ({右}))", "整数"
+            if 左型 == "布尔" and 右型 == "布尔":
+                符 = "&&" if 算 == "&" else "||"
+                return f"(({左}) {符} ({右}))", "布尔"
+            if 左型 == "任意" or 右型 == "任意":
+                return (f'zy_值算({self.到值(左, 左型)}, '
+                        f'{self.到值(右, 右型)}, "{算}")'), "任意"
+            raise 后端不支持(
+                f"`{算}` 只能用在整数（位运算）或布尔（逻辑）之间，"
+                f"这里是「{左型}」和「{右型}」")
+        if 算 in ("^", "<<", ">>"):
+            if 左型 == "整数" and 右型 == "整数":
+                return f"(({左}) {算} ({右}))", "整数"
+            if 左型 == "任意" or 右型 == "任意":
+                return (f'zy_值算({self.到值(左, 左型)}, '
+                        f'{self.到值(右, 右型)}, "{算}")'), "任意"
+            raise 后端不支持(
+                f"`{算}` 只吃整数，这里是「{左型}」和「{右型}」")
+
+        左值 = self.到值(左, 左型)
+        右值 = self.到值(右, 右型)
+
+        if 算 in ("==", "=", "等于"):
+            return f"({self.等值(左, 左型, 右, 右型)})", "布尔"
+        if 算 in ("!=", "≠", "不等于"):
+            return f"(!{self.等值(左, 左型, 右, 右型)})", "布尔"
+        直比 = 左型 == 右型 and 左型 in ("整数", "小数")
+        for 号们, 符, 值符 in ((("<", "小于"), "<", "< 0"),
+                              ((">", "大于"), ">", "> 0"),
+                              (("<=", "≤", "小于等于"), "<=", "<= 0"),
+                              ((">=", "≥", "大于等于"), ">=", ">= 0")):
+            if 算 in 号们:
+                if 直比:
+                    return f"(({左}) {符} ({右}))", "布尔"
+                return f"(zy_值比({左值}, {右值}) {值符})", "布尔"
+
+        算码 = {"+": "+", "＋": "+", "加": "+",
+                "-": "-", "－": "-", "减": "-",
+                "*": "*", "×": "*", "乘": "*",
+                "/": "/", "÷": "/", "除": "/",
+                "//": "//", "整除": "//",
+                "%": "%", "％": "%", "取余": "%",
+                "**": "**", "幂": "**"}.get(算)
+        if 算码 and (左型 == "任意" or 右型 == "任意"):
+            # 算术里有一边是「任意」：交给运行库按实际种类分派
+            return f'zy_值算({左值}, {右值}, "{算码}")', "任意"
+        if 算 in ("+", "＋", "加"):
+            if 左型 == "文本" or 右型 == "文本":
+                return f"zy_拼({self.到文(左, 左型)}, {self.到文(右, 右型)})", "文本"
+            if 左型.startswith("列表") or 右型.startswith("列表"):
+                return f"zy_列表连({左}, {右})", "列表"
+            if 左型 == "小数" or 右型 == "小数":
+                return f"((double)({左}) + (double)({右}))", "小数"
+            return f"zy_整加({左}, {右})", "整数"
+        if 算 in ("-", "－", "减"):
+            if 左型 == "小数" or 右型 == "小数":
+                return f"((double)({左}) - (double)({右}))", "小数"
+            return f"zy_整减({左}, {右})", "整数"
+        if 算 in ("*", "×", "乘"):
+            if 左型 == "文本" and 右型 == "整数":
+                return f"zy_文复({左}, {右})", "文本"
+            if 左型 == "小数" or 右型 == "小数":
+                return f"((double)({左}) * (double)({右}))", "小数"
+            return f"zy_整乘({左}, {右})", "整数"
+        if 算 in ("/", "÷", "除"):
+            return f"zy_除((double)({左}), (double)({右}))", "小数"
+        if 算 in ("//", "整除"):
+            return f"zy_整除({左}, {右})", "整数"
+        if 算 in ("%", "％", "取余"):
+            return f"zy_取模({左}, {右})", "整数"
+        if 算 in ("**", "幂"):
+            return f"pow((double)({左}), (double)({右}))", "小数"
+        raise 后端不支持(f"C 后端还不支持运算符 `{算}`")
+
+    # ------------------------------------------------ 匿名函数 / 高阶
+
+    def _记标识符(self, 节点, 排除, 收集):
+        if isinstance(节点, (list, tuple)):
+            for x in 节点:
+                self._记标识符(x, 排除, 收集)
+            return
+        if not hasattr(节点, "种类"):
+            return
+        if 节点.种类 == "标识符":
+            名 = 节点.名
+            if 名 not in 排除 and 名 not in 收集 and (
+                    名 in self.变量 or 名 in self.全局):
+                收集.append(名)
+            return
+        for v in vars(节点).values():
+            self._记标识符(v, 排除, 收集)
+
+    def _不是函数值(self, 节点):
+        if 节点.种类 == "标识符" and 节点.名 in self.函数:
+            raise 后端不支持(
+                f"`{节点.名}` 是 `定义` 出来的函数，不能当值传（不能直接写名字）"
+                f"——要直接写 `函数(参数)：表达式`")
+        raise 后端不支持(
+            "这里要写 `函数(参数)：表达式`——C 后端只支持直接写出来的匿名函数")
+
+    def 元型(self, 型):
+        if not 型:
+            return "任意"
+        基 = 型.replace("（带载荷）", "")
+        if 基.startswith("列表<") and 基.endswith(">"):
+            内 = 基[3:-1]
+            return 内 if "<" not in 内 else "任意"
+        return "任意"
+
+    def 闭包(self, 节点, 参型们):
+        号 = self.闭包号
+        self.闭包号 += 1
+        参名们 = [参["名"] for 参 in 节点.参数]
+        自由 = []
+        self._记标识符(节点.体, set(参名们), 自由)
+        环名 = f"zy_环{号}"
+        出 = []
+        for 名 in 自由:
+            C名, 型 = self.变量.get(名) or self.全局.get(名)
+            出.append(f"    {self.C型(型)} v_{名};   /* 捕获 {名} */")
+        if 自由:
+            出 = [f"typedef struct {{"] + 出 + [f"}} {环名};"]
+        出.append(f"static zy_值 zy_闭{号}(void *zy_环p, zy_值 甲, zy_值 乙) {{")
+        出.append("    (void)zy_环p; (void)乙;")
+        if 自由:
+            出.append(f"    {环名} *zy_我 = ({环名} *)zy_环p;")
+            for 名 in 自由:
+                C名, 型 = self.变量.get(名) or self.全局.get(名)
+                出.append(f"    {self.C型(型)} {C名} = zy_我->v_{名};")
+        旧变 = dict(self.变量)
+        旧缩, 旧返 = self.缩进, self.返回型
+        self.缩进 = 2
+        self.变量 = dict(旧变)
+        for i, 名 in enumerate(参名们):
+            型 = 参型们[i] if i < len(参型们) else "任意"
+            C变量 = self.新号()
+            self.变量[名] = [C变量, 型]
+            源 = "甲" if i == 0 else "乙"
+            if 型 == "任意":
+                出.append(f"    zy_值 {C变量} = {源};")
+            else:
+                出.append(f"    {self.C型(型)} {C变量} = {self.取值到型(源, 型)};")
+        try:
+            码, 回型 = self.式(节点.体)
+            出.append(f"    return {self.到值(码, 回型)};")
+        finally:
+            self.变量 = 旧变
+            self.缩进, self.返回型 = 旧缩, 旧返
+        出.append("}")
+        self.闭包码.extend(出)
+        if not 自由:
+            return f"zy_闭{号}", "NULL", 回型
+        项 = [(self.变量.get(名) or self.全局.get(名))[0] for 名 in 自由]
+        return f"zy_闭{号}", f"(&(zy_环{号}){{{', '.join(项)}}})", 回型
+
+    def _高阶(self, 名, e):
+        参 = e.参数
+
+        def 列表元(节点):
+            码, 型 = self.式(节点)
+            return 码, 型, self.元型(型)
+
+        if 名 in ("映射", "筛选"):
+            if len(参) != 2:
+                raise 后端不支持(f"`{名}` 要两个参数：列表、函数")
+            列码, _, 元 = 列表元(参[0])
+            if 参[1].种类 != "匿名函数":
+                self._不是函数值(参[1])
+            函, 环, 回 = self.闭包(参[1], [元])
+            C名 = "zy_映射" if 名 == "映射" else "zy_筛选"
+            return f"{C名}({列码}, {函}, {环})", f"列表<{回}>"
+        if 名 == "归约":
+            if len(参) not in (2, 3):
+                raise 后端不支持("`归约` 要两个或三个参数：列表、函数、初值")
+            列码, _, 元 = 列表元(参[0])
+            if 参[1].种类 != "匿名函数":
+                self._不是函数值(参[1])
+            if len(参) == 3:
+                初码, 累型 = self.式(参[2])
+                初码 = self.到值(初码, 累型)
+                有初 = 1
+            else:
+                初码, 累型 = "((zy_值){0})", 元
+                有初 = 0
+            函, 环, 回 = self.闭包(参[1], [累型, 元])
+            return (self.取值到型(
+                f"zy_归约({列码}, {函}, {初码}, {有初}, {环})", 回), 回)
+        if not 参:
+            raise 后端不支持("`排序` 至少要一个列表")
+        列码, 列型, 元 = 列表元(参[0])
+        余 = list(参[1:])
+        倒 = "0"
+        if 余 and 余[0].种类 != "匿名函数":
+            倒码, 倒型 = self.式(余[0])
+            if 倒型 != "布尔":
+                raise 后端不支持("`排序` 的第二个参数要布尔（真 升序 / 假 保持升序）")
+            倒 = f"({倒码})"
+            余 = 余[1:]
+        if 余:
+            if 余[0].种类 != "匿名函数":
+                self._不是函数值(余[0])
+            函, 环, _ = self.闭包(余[0], [元])
+            return f"zy_排序键副({列码}, {倒}, {函}, {环})", 列型
+        return f"zy_排序副({列码}, {倒})", 列型
+
+    def 等值(self, 左, 左型, 右, 右型):
+        for 型 in (左型, 右型):
+            if 型 and "（带载荷）" in 型:
+                raise 后端不支持(
+                    f"枚举 `{型.replace('（带载荷）', '')}` 的载荷成员不能直接比较"
+                    f"——先 `匹配` 取出载荷")
+        if (左型 in self.枚举) or (右型 in self.枚举):
+            return f"(({左}).标签 == ({右}).标签)"
+        if 左型.startswith("列表") and 右型.startswith("列表"):
+            return f"zy_列表等({左}, {右})"
+        if 左型.startswith("字典") and 右型.startswith("字典"):
+            return f"zy_字典等({左}, {右})"
+        if 左型.startswith("元组") and 右型.startswith("元组"):
+            return f"zy_元组等({左}, {右})"
+        if 左型 == 右型 and 左型 in ("整数", "小数", "布尔"):
+            # 同型标量直接比：走 zy_同值 要把两边装成 64 字节的 zy_值，白花时间
+            return f"({左} == {右})"
+        return f"zy_同值({self.到值(左, 左型)}, {self.到值(右, 右型)})"
+
+    def _式_条件表达式(self, e):
+        条, _ = self.式(e.条件)
+        甲, 甲型 = self.式(e.真)
+        乙, _ = self.式(e.假)
+        return f"(({条}) ? ({甲}) : ({乙}))", 甲型
+
+    def _式_列表(self, e):
+        项 = []
+        for 元素 in e.元素:
+            代码, 型 = self.式(元素)
+            项.append(self.到值(代码, 型))
+        型 = self.式型(e)
+        return (f"zy_列表造((int64_t){len(项)}, (zy_值[]){{{', '.join(项)}}})"), 型
+
+    def _式_元组(self, e):
+        项 = []
+        for 元素 in e.元素:
+            代码, 型 = self.式(元素)
+            项.append(self.到值(代码, 型))
+        return (f"zy_元组造((int64_t){len(项)}, (zy_值[]){{{', '.join(项)}}})"), "元组"
+
+    def _式_字典(self, e):
+        键们 = []
+        值们 = []
+        for 键, 值 in e.对:
+            键码, 键型 = self.式(键)
+            值码, 值型 = self.式(值)
+            键们.append(self.到值(键码, 键型))
+            值们.append(self.到值(值码, 值型))
+        return (f"zy_字典造((int64_t){len(键们)}, (zy_值[]){{{', '.join(键们)}}}, "
+                f"(zy_值[]){{{', '.join(值们)}}})"), "字典"
+
+    def _式_取索引(self, e):
+        对象, 对象型 = self.式(e.对象)
+        索引, _ = self.式(e.索引)
+        if 对象型.startswith("列表"):
+            元素 = 元素型(对象型)
+            取 = f"zy_列表取({对象}, {索引})"
+            return self.取值到型(取, 元素), 元素
+        if 对象型 == "文本":
+            return f"zy_文取({对象}, {索引})", "文本"
+        if 对象型.startswith("字典"):
+            内 = (对象型[3:-1] if 对象型.startswith("字典<")
+                  else "任意，任意").replace(",", "，")
+            值型 = 内.split("，")[-1].strip()
+            取 = f"zy_字典取({对象}, {self.到值(索引, self.式型(e.索引))})"
+            return self.取值到型(取, 值型), 值型
+        if 对象型.startswith("元组"):
+            取 = f"zy_元组取({对象}, {索引})"
+            内 = 对象型[3:-1] if 对象型.startswith("元组<") else ""
+            元 = [x.strip() for x in 内.split("，")] if 内 else []
+            if 元 and e.索引.种类 == "常量" and isinstance(e.索引.值, int):
+                位 = e.索引.值
+                if -len(元) <= 位 < len(元):
+                    return self.取值到型(取, 元[位]), 元[位]
+            return 取, "任意"
+        raise 后端不支持(f"C 后端不会对「{对象型}」取索引")
+
+    def _式_切片(self, e):
+        对象, 对象型 = self.式(e.对象)
+        起 = self.式(e.起)[0] if e.起 is not None else "0"
+        止 = self.式(e.止)[0] if e.止 is not None else "0"
+        有起 = "1" if e.起 is not None else "0"
+        有止 = "1" if e.止 is not None else "0"
+        步 = self.式(e.步)[0] if getattr(e, "步", None) is not None else "1"
+        if 对象型 == "文本":
+            return (f"zy_文切({对象}, {有起}, {起}, {有止}, {止}, {步})"), "文本"
+        if 对象型.startswith("列表"):
+            return (f"zy_列表切({对象}, {有起}, {起}, {有止}, {止}, {步})"), 对象型
+        raise 后端不支持(f"C 后端不会切「{对象型}」")
+
+    def _式_取成员(self, e):
+        if e.对象.种类 == "标识符" and e.对象.名 in self.枚举:
+            枚 = self.枚举[e.对象.名]
+            成员 = 枚["成员"].get(e.名)
+            if 成员 is None:
+                raise 后端不支持(f"枚举 `{e.对象.名}` 里没有 `{e.名}`")
+            型 = e.对象.名 + ("（带载荷）" if 成员[1] else "")
+            return self.枚举值(e.对象.名, e.名), 型
+        if e.对象.种类 == "标识符" and e.对象.名 in self.模块:
+            return self.模块成员(e.对象.名, e.名, [], None)
+        对象, 对象型 = self.式(e.对象)
+        if 对象型 == "错误":
+            表 = {"描述": "描述", "消息": "描述", "类型名": "类型名",
+                  "类型": "类型名", "位置": "位置", "原因": "原因"}
+            if e.名 not in 表:
+                raise 后端不支持(f"错误对象里没有 `{e.名}`")
+            域 = 表[e.名]
+            if 域 == "原因":
+                return f"(({对象})->原因)", "错误"
+            return f"(({对象})->{域})", "文本"
+        if 对象型.startswith("实例:"):
+            类 = self.类[对象型[3:]]
+            if e.名 in 类["字段"]:
+                return f"(({对象})->f{类['序'][e.名]})", 类["字段"][e.名]
+            if e.名 in 类["属性"]:
+                信息 = 类["属性"][e.名]
+                if 信息["取"] is None:
+                    raise 后端不支持(f"属性 `{e.名}` 没有 `取：`，读不出来")
+                i = 信息["编号"]
+                return (f"zyc_{i}_p_{e.名}((zyc_{i} *)({对象}))", 信息["类型"])
+        if 对象型.startswith("协议:"):
+            协 = self.协议[对象型[3:]]
+            if e.名 not in 协["方法"]:
+                raise 后端不支持(f"协议 `{对象型[3:]}` 里没有成员 `{e.名}`")
+            raise 后端不支持(
+                f"协议成员 `{e.名}` 要加括号调用：`{e.名}（…）`",
+                "协议只描述「能做什么」，不是字段，读不出来")
+        raise 后端不支持(f"C 后端还不支持成员 `{e.名}`")
+
+    def _式_调用(self, e):
+        目标 = e.目标
+        if 目标.种类 == "标识符":
+            名 = 目标.名
+            if 名 in ("映射", "筛选", "归约", "排序"):
+                高 = self._高阶(名, e)
+                if 高 is not None:
+                    return 高
+            if 名 in self.类:
+                return self._造对象(e, self.类[名])
+            当前 = getattr(self, "当前类", None)
+            if 当前 is not None and 名 in 当前["方法"] and 名 != "构造":
+                return self._自身调用(名, e, 当前)
+            if 名 in self.从导入:
+                实参 = []
+                for 参 in e.参数:
+                    实参.append(self.式(参))
+                return self.模块成员(self.从导入[名], 名, 实参, e)
+            if 名 in self.外部函数:
+                C名, 返回, 参数表 = self.外部函数[名]
+                实参 = []
+                for i, 参 in enumerate(e.参数):
+                    代码, 型 = self.式(参)
+                    要 = 参数表[i][1] if i < len(参数表) else None
+                    实参.append(self.到型(代码, 型, 要) if 要 else 代码)
+                return f"{C名}({', '.join(实参)})", 返回
+            if 名 in self.函数:
+                C名, 返回, 参数表, _ = self.函数[名]
+                实参 = []
+                for i, 参 in enumerate(e.参数):
+                    代码, 型 = self.式(参)
+                    要 = 参数表[i][1] if i < len(参数表) else None
+                    实参.append(self.到型(代码, 型, 要) if 要 else 代码)
+                return f"{C名}({', '.join(实参)})", 返回
+            return 内置调用(名, e, self)
+        if 目标.种类 == "取成员":
+            if 目标.对象.种类 == "标识符" and 目标.对象.名 in self.枚举:
+                枚 = self.枚举[目标.对象.名]
+                成员 = 枚["成员"].get(目标.名)
+                if 成员 is None:
+                    raise 后端不支持(
+                        f"枚举 `{目标.对象.名}` 里没有 `{目标.名}`")
+                if not 成员[1]:
+                    raise 后端不支持(
+                        f"枚举 `{目标.对象.名}.{目标.名}` 不带载荷，不用加括号调用")
+                if len(e.参数) > 1:
+                    raise 后端不支持(
+                        f"枚举 `{目标.对象.名}.{目标.名}` 只支持一个载荷")
+                码, 型 = self.式(e.参数[0])
+                载荷型 = 成员[2][0][1] if 成员[2] else None
+                值 = self.到型(码, 型, 载荷型) if 载荷型 else 码
+                return (self.枚举值(目标.对象.名, 目标.名,
+                                    self.到值(值, 载荷型 or 型)),
+                        f"{目标.对象.名}（带载荷）")
+            if 目标.名 == "构造" and 目标.对象.种类 == "标识符":
+                类名 = 目标.对象.名
+                if 类名 in self.类:
+                    return self._造对象(e, self.类[类名])
+                if 类名 == "父类":
+                    当前 = getattr(self, "当前类", None)
+                    父名 = 当前["父类"] if 当前 else None
+                    if not 父名 or 父名 not in self.类:
+                        raise 后端不支持("`父类.构造` 只能在有父类的类里用")
+                    return self._父构造(e, self.类[父名])
+                raise 后端不支持(
+                    f"`{类名}` 不是本文件里的类，C 后端暂时不支持跨文件造对象")
+            if 目标.对象.种类 == "标识符" and 目标.对象.名 in self.模块:
+                实参 = []
+                for 参 in e.参数:
+                    实参.append(self.式(参))
+                return self.模块成员(目标.对象.名, 目标.名, 实参, e)
+            对象, 对象型 = self.式(目标.对象)
+            if 对象型.startswith("协议:"):
+                协名 = 对象型[3:]
+                方法 = self.协议[协名]["方法"].get(目标.名)
+                if 方法 is None:
+                    raise 后端不支持(f"协议 `{协名}` 里没有 `{目标.名}`")
+                返回, 参数表 = 方法
+                实参 = []
+                for i, 参 in enumerate(e.参数):
+                    代码, 型 = self.式(参)
+                    要 = 参数表[i][1] if i < len(参数表) else None
+                    实参.append(self.到型(代码, 型, 要) if 要 else 代码)
+                参型 = ", ".join(self.C型(型) for _, 型 in 参数表)
+                返回C = self.C型(返回) if 返回 != "空" else "void"
+                指针 = f"{返回C} (*)(void *{', ' if 参型 else ''}{参型})"
+                码 = (f"(({指针})((zy_头 *)({对象}))->类型->方法"
+                      f"[{self.方法槽[目标.名]}])"
+                      f"((void *)({对象}){', ' if 实参 else ''}{', '.join(实参)})")
+                return 码, 返回
+            if 对象型.startswith("实例:"):
+                类 = self.类[对象型[3:]]
+                方法 = 类["方法"].get(目标.名)
+                if 方法 is None:
+                    raise 后端不支持(
+                        f"类 `{对象型[3:]}` 没有方法 `{目标.名}`")
+                返回, 参数表 = 方法[0], 方法[1]
+                实参 = []
+                for i, 参 in enumerate(e.参数):
+                    代码, 型 = self.式(参)
+                    要 = 参数表[i][1] if i < len(参数表) else None
+                    实参.append(self.到型(代码, 型, 要) if 要 else 代码)
+                参型 = ", ".join(self.C型(型) for _, 型 in 参数表)
+                返回C = self.C型(返回) if 返回 != "空" else "void"
+                指针 = f"{返回C} (*)(void *{', ' if 参型 else ''}{参型})"
+                码 = (f"(({指针})((zy_头 *)({对象}))->类型->方法[{self.方法槽[目标.名]}])"
+                      f"((void *)({对象}){', ' if 实参 else ''}{', '.join(实参)})")
+                return 码, 返回
+            名字 = 目标.名
+            return 内置方法(名字, 对象, 对象型, e, self)
+        raise 后端不支持("C 后端还不支持这种调用")
+
+    # -------------------------------------------------- 枚举
+
+    def _收枚举(self, n):
+        枚 = {"编号": len(self.枚举), "名": n.名, "成员": {}}
+        for i, 成员 in enumerate(n.成员):
+            名 = 成员.名 if hasattr(成员, "名") else 成员[0]
+            参数表 = []
+            for 参名, 参型 in (getattr(成员, "字段", None) or []):
+                参数表.append((参名, self.注解(参型) or "任意"))
+            枚["成员"][名] = (i, bool(参数表), 参数表)
+        self.枚举[n.名] = 枚
+
+    def 枚举值(self, 枚举名, 成员名, 载荷="zy_值整(0)"):
+        枚 = self.枚举[枚举名]
+        序 = 枚["成员"][成员名][0]
+        return (f"((zy_枚_{枚['编号']}){{{序}, "
+                f"{C串(枚举名 + '.' + 成员名)}, {载荷}}})")
+
+    def _句_枚举(self, s, 顶层=False):
+        return []
+
+    # -------------------------------------------------- 标准库成员
+
+    def 图像成员(self, 成员名, 参, e):
+        """`图像` 模块在 C 后端：返回 (代码, 型)。"""
+        self.用图像 = True
+
+        def 路(i=0):
+            if i >= len(参):
+                raise 后端不支持(f"`图像.{成员名}` 少了文件路径这个参数")
+            return self.到文(参[i][0], 参[i][1])
+
+        def 图(i=1):
+            if i >= len(参):
+                raise 后端不支持(f"`图像.{成员名}` 少了「图」这个参数")
+            return 参[i][0]
+
+        def 整(i, 默="0"):
+            return self.到型(参[i][0], 参[i][1], "整数") if i < len(参) else 默
+
+        if 成员名 == "新建":
+            if len(参) < 2:
+                raise 后端不支持("`图像.新建` 要宽和高两个参数")
+            return (f"zy_图新建({整(0)}, {整(1)}, {整(2, '16777215')})", "任意")
+        if 成员名 == "尺寸":
+            return f"zy_图尺寸({路(0)})", "任意"
+        if 成员名 == "读BMP":
+            return f"zy_读BMP({路(0)})", "任意"
+        if 成员名 == "读PNG":
+            return f"zy_读PNG({路(0)})", "任意"
+        if 成员名 == "读图":
+            return f"zy_读图({路(0)})", "任意"
+        if 成员名 == "写BMP":
+            return f"zy_写BMP({路(0)}, {图()})", "空"
+        if 成员名 == "写PNG":
+            return f"zy_写PNG({路(0)}, {图()})", "空"
+        if 成员名 == "写JPEG":
+            return f"zy_写JPEG({路(0)}, {图()}, {整(2, '85')})", "空"
+        if 成员名 == "存图":
+            return f"zy_存图({路(0)}, {图()}, {整(2, '85')})", "空"
+        if 成员名 == "取":
+            if len(参) < 3:
+                raise 后端不支持("`图像.取` 要（图，x，y）三个参数")
+            return f"zy_图取({图(0)}, {整(1)}, {整(2)})", "整数"
+        if 成员名 == "放":
+            if len(参) < 4:
+                raise 后端不支持("`图像.放` 要（图，x，y，颜色）四个参数")
+            return f"zy_图放({图(0)}, {整(1)}, {整(2)}, {整(3)})", "空"
+        if 成员名 == "灰度":
+            return f"zy_图灰度({图(0)})", "任意"
+        if 成员名 == "反色":
+            return f"zy_图反色({图(0)})", "任意"
+        if 成员名 == "放大":
+            return f"zy_图放大({图(0)}, {整(1)})", "任意"
+        raise 后端不支持(f"`图像` 里没有 `{成员名}`")
+
+    def 模块成员(self, 模块名, 成员名, 参, e):
+        """标准库成员：返回 (代码, 型)。参 是 [(代码, 型)]。"""
+
+        def 数(i=0, 默认="0.0"):
+            return self.到数(参[i][0], 参[i][1]) if i < len(参) else 默认
+
+        def 整(i=0, 默认="0"):
+            return self.到型(参[i][0], 参[i][1], "整数") if i < len(参) else 默认
+
+        def 文(i=0, 默认='""'):
+            return self.到文(参[i][0], 参[i][1]) if i < len(参) else 默认
+
+        if 模块名 == "图像":
+            return self.图像成员(成员名, 参, e)
+
+        if 模块名 in ("并发", "服务", "数据库", "声音", "智能"):
+            谁 = {"并发": "线程与锁", "服务": "TCP / HTTP 服务端",
+                  "数据库": "SQLite 数据库",
+                  "声音": "声音",
+                  "智能": "联网调大模型"}[模块名]
+            raise 后端不支持(
+                f"`{模块名}` 模块（{谁}）现在只能用解释器跑（Ctrl+F5 / 幼雅 运行）\n"
+                f"  原因：它要连操作系统现成的线程、套接字、数据库这些设施，"
+                f"而原生版是纯 C 程序，还没把它们搬进来。\n"
+                f"  程序其它部分照样能构建成 exe，把这一块换个写法就行。")
+
+        if 模块名 == "数学":
+            if 成员名 in ("圆周率", "pi"):
+                return "3.14159265358979323846", "小数"
+            if 成员名 in ("自然常数", "e"):
+                return "2.71828182845904523536", "小数"
+            if 成员名 == "绝对值":
+                if 参 and 参[0][1] == "整数":
+                    return f"llabs({整(0)})", "整数"
+                return f"fabs({数(0)})", "小数"
+            if 成员名 in ("向上取整", "ceil"):
+                return f"(int64_t)ceil({数(0)})", "整数"
+            if 成员名 in ("向下取整", "floor"):
+                return f"(int64_t)floor({数(0)})", "整数"
+            if 成员名 in ("四舍五入", "round"):
+                return f"llround({数(0)})", "整数"
+            if 成员名 in ("幂", "power"):
+                return f"pow({数(0)}, {数(1)})", "小数"
+            if 成员名 in ("平方根", "sqrt"):
+                return f"sqrt({数(0)})", "小数"
+            if 成员名 in ("立方根", "cbrt"):
+                return f"cbrt({数(0)})", "小数"
+            if 成员名 in ("对数", "log"):
+                return f"log({数(0)})", "小数"
+            if 成员名 in ("常用对数", "log10"):
+                return f"log10({数(0)})", "小数"
+            if 成员名 in ("指数", "exp"):
+                return f"exp({数(0)})", "小数"
+            if 成员名 in ("正弦", "sin"):
+                return f"sin({数(0)})", "小数"
+            if 成员名 in ("余弦", "cos"):
+                return f"cos({数(0)})", "小数"
+            if 成员名 in ("正切", "tan"):
+                return f"tan({数(0)})", "小数"
+            if 成员名 in ("取余", "fmod"):
+                return f"fmod({数(0)}, {数(1, '1.0')})", "小数"
+            raise 后端不支持(f"`数学` 里没有 `{成员名}`")
+
+        if 模块名 == "时间":
+            if 成员名 == "今天":
+                return "zy_今天()", "文本"
+            if 成员名 == "现在":
+                return "zy_现在()", "文本"
+            if 成员名 == "时间戳":
+                return "zy_时间戳()", "小数"
+            if 成员名 == "计时":
+                return "zy_计时()", "小数"
+            if 成员名 == "延时":
+                return f"zy_延时({数(0)})", "空"
+            if 成员名 in ("格式化", "时间格式化"):
+                return f'zy_时间格式化({数(0)}, {文(1, chr(34) + "%Y-%m-%d %H:%M:%S" + chr(34))})', "文本"
+            if 成员名 == "解析":
+                return f"zy_时间解析({文(0)})", "小数"
+            if 成员名 == "加减":
+                return f"zy_时间加减({数(0)}, {数(1)})", "小数"
+            if 成员名 == "差值":
+                return f"zy_时间差值({数(0)}, {数(1)})", "小数"
+            if 成员名 == "星期":
+                return f"zy_时间星期({数(0)})", "文本"
+            raise 后端不支持(f"`时间` 里没有 `{成员名}`")
+
+        if 模块名 == "随机":
+            if 成员名 == "随机整数":
+                return f"zy_随机整数({整(0)}, {整(1, '100')})", "整数"
+            if 成员名 == "随机小数":
+                return f"zy_随机小数({数(0, '0.0')}, {数(1, '1.0')})", "小数"
+            if 成员名 in ("选择", "随机"):
+                return f"zy_随机选择({参[0][0]})", "任意"
+            if 成员名 == "打乱":
+                return f"zy_随机打乱({参[0][0]})", "空"
+            raise 后端不支持(f"`随机` 里没有 `{成员名}`")
+
+        if 模块名 == "文件":
+            if 成员名 in ("写入文件", "写入"):
+                return f"zy_写文件({文(0)}, {文(1)})", "空"
+            if 成员名 in ("追加文件", "追加"):
+                return f"zy_追加文件({文(0)}, {文(1)})", "空"
+            if 成员名 == "读取字节":
+                return f"zy_读取字节({文(0)})", "列表<整数>"
+            if 成员名 == "写入字节":
+                if len(参) < 2:
+                    raise 后端不支持("`写入字节` 要两个参数：路径、字节")
+                return f"zy_写入字节({文(0)}, {参[1][0]})", "空"
+            if 成员名 in ("读取文件", "读文件", "读取"):
+                return f"zy_读文件({文(0)})", "文本"
+            if 成员名 in ("读取行列表", "行列表"):
+                return f"zy_读行列表({文(0)})", "列表<文本>"
+            if 成员名 in ("存在", "文件在"):
+                return f"zy_文件在({文(0)})", "布尔"
+            if 成员名 in ("删除", "删除文件"):
+                return f"zy_删文件({文(0)})", "空"
+            if 成员名 in ("重命名", "改名"):
+                return f"zy_改文件名({文(0)}, {文(1)})", "空"
+            if 成员名 in ("列目录", "目录列表"):
+                return f"zy_列目录({文(0)})", "列表<文本>"
+            if 成员名 in ("建目录", "新建目录"):
+                return f"zy_建目录({文(0)})", "空"
+            if 成员名 == "是文件":
+                return f"zy_是文件({文(0)})", "布尔"
+            if 成员名 == "是目录":
+                return f"zy_是目录({文(0)})", "布尔"
+            if 成员名 in ("当前目录", "工作目录"):
+                return "zy_当前目录()", "文本"
+            raise 后端不支持(f"`文件` 里没有 `{成员名}`")
+
+        if 模块名 == "系统":
+            if 成员名 == "环境变量":
+                return f"zy_环境变量({文(0)}, {文(1)})", "文本"
+            if 成员名 in ("当前目录", "工作目录"):
+                return "zy_当前目录()", "文本"
+            if 成员名 in ("参数", "命令行参数"):
+                return "zy_参数()", "列表<文本>"
+            if 成员名 == "平台":
+                return "zy_系统平台()", "文本"
+            if 成员名 == "执行":
+                return f"zy_系统执行({文(0)})", "字典<文本，任意>"
+            raise 后端不支持(f"`系统` 里没有 `{成员名}`")
+
+        if 模块名 == "编码":
+            if 成员名 == "转字节":
+                return f"zy_转字节({文(0)})", "列表<整数>"
+            if 成员名 == "从字节":
+                if not 参:
+                    raise 后端不支持("`从字节` 要一串字节")
+                return f"zy_从字节({参[0][0]})", "文本"
+            if 成员名 == "转十六进制":
+                return f"zy_转十六进制({文(0)})", "文本"
+            if 成员名 in ("base64编码", "编码64"):
+                return f"zy_base64编码({文(0)})", "文本"
+            if 成员名 in ("base64解码", "解码64"):
+                return f"zy_base64解码({文(0)})", "文本"
+            if 成员名 in ("转JSON", "写成JSON"):
+                值 = self.到值(参[0][0], 参[0][1]) if 参 else "zy_值整(0)"
+                美化 = "1" if len(参) > 1 else "0"
+                return f"zy_转JSON({值}, {美化})", "文本"
+            if 成员名 in ("解析JSON", "解析为任意"):
+                return f"zy_json解析({文(0)})", "任意"
+            for 后缀, 函数, 型 in (("字典", "zy_解析为字典", "字典<文本，任意>"),
+                                   ("列表", "zy_解析为列表", "列表<任意>"),
+                                   ("文本", "zy_解析为文本", "文本"),
+                                   ("整数", "zy_解析为整数", "整数"),
+                                   ("小数", "zy_解析为小数", "小数"),
+                                   ("布尔", "zy_解析为布尔", "布尔")):
+                if 成员名 == "解析为" + 后缀:
+                    return f"{函数}({文(0)})", 型
+            raise 后端不支持(f"`编码` 里没有 `{成员名}`")
+
+        if 模块名 == "正则":
+            if 成员名 in ("查找", "查"):
+                return f"zy_正则查({文(0)}, {文(1)})", "文本"
+            if 成员名 in ("查找全部", "全部", "全部匹配"):
+                return f"zy_正则全({文(0)}, {文(1)})", "列表<文本>"
+            if 成员名 in ("替换", "替"):
+                return f"zy_正则替({文(0)}, {文(1)}, {文(2)})", "文本"
+            if 成员名 in ("分割", "分"):
+                return f"zy_正则分({文(0)}, {文(1)})", "列表<文本>"
+            if 成员名 in ("匹配", "是否匹配", "契"):
+                return f"zy_正则契({文(0)}, {文(1)})", "布尔"
+            raise 后端不支持(f"`正则` 里没有 `{成员名}`")
+
+        if 模块名 in ("界面", "网络"):
+            raise 后端不支持(
+                f"`{模块名}` 库只能用解释器跑（F5 / `幼雅 运行`）",
+                "窗口、网络这些要连系统能力，原生端不偷偷接一套；"
+                "这段程序改成按 F5 直接跑就行，速度不受影响的地方不用管")
+        raise 后端不支持(f"C 后端还不认识模块 `{模块名}`")
+
+    # -------------------------------------------------- 值转换
+
+    def 到值(self, 代码, 型):
+        if 型 == "任意":
+            return 代码
+        if 型 and "（带载荷）" in 型:
+            raise 后端不支持(
+                f"枚举 `{型.replace('（带载荷）', '')}` 的这个成员带载荷，"
+                f"不能直接显示或塞进值里——先 `匹配` 取出载荷")
+        if 型 in self.枚举:
+            基 = 型
+            return f"zy_值文(({代码}).名)"
+        if 型 and 型.startswith("实例:"):
+            类 = self.类.get(型[3:])
+            if 类 is not None:
+                return (f'zy_值实例((void *)({代码}), '
+                        f'zyc_{类["编号"]}_文({代码}))')
+            return (f'zy_值实例((void *)({代码}), "{型[3:]}")')
+        if 型 in 值包:
+            return 值包[型].format(代码)
+        if 型 == "空":
+            return "zy_值整(0)"
+        if 型 == "错误":
+            raise 后端不支持("C 后端不把错误对象塞进值里")
+        if 型.startswith("列表"):
+            return f"zy_值列表({代码})"
+        if 型.startswith("字典"):
+            return f"zy_值字典({代码})"
+        if 型.startswith("元组"):
+            return f"zy_值元组({代码})"
+        if 型.startswith("集合"):
+            return f"zy_值集合({代码})"
+        if 型.startswith("实例:"):
+            return (f'zy_值实例((void *)({代码}), "{型[3:]}")')
+        if 型.startswith("协议:"):
+            return f"zy_值协议((void *)({代码}))"
+        raise 后端不支持(f"C 后端不会把「{型}」包成值")
+
+    def 取值到型(self, 取值码, 型):
+        if 型 in 值取:
+            return 值取[型].format(取值码)
+        if 型 == "任意":
+            return 取值码
+        if 型.startswith("列表"):
+            return f"({取值码}).l"
+        if 型.startswith("字典"):
+            return f"({取值码}).m"
+        if 型.startswith("元组"):
+            return f"({取值码}).u"
+        if 型.startswith("集合"):
+            return f"({取值码}).m"
+        if 型.startswith("实例:"):
+            编号 = self.类[型[3:]]["编号"] if 型[3:] in self.类 else None
+            if 编号 is None:
+                raise 后端不支持(f"C 后端不认识类「{型[3:]}」")
+            return f"((zyc_{编号} *)(void *)(({取值码}).u))"
+        if 型.startswith("协议:"):
+            return f"((void *)(({取值码}).u))"
+        raise 后端不支持(f"C 后端不会把值取成「{型}」")
+
+    def 到文(self, 代码, 型):
+        if 型 == "任意":
+            return f"zy_值显文({代码})"
+        if 型 in 文转:
+            return 文转[型].format(代码)
+        return f"zy_值显文({self.到值(代码, 型)})"
+
+    def 到型(self, 代码, 型, 要):
+        if 型 and "（带载荷）" in 型:
+            型 = 型.replace("（带载荷）", "")
+        if 要 is None or 型 == 要:
+            return 代码
+        if 要 == "任意":
+            return self.到值(代码, 型)
+        if (型.startswith("列表") and 要.startswith("列表")) or \
+           (型.startswith("字典") and 要.startswith("字典")) or \
+           (型.startswith("元组") and 要.startswith("元组")):
+            return 代码
+        if 型 == "任意":
+            return self.取值到型(代码, 要)
+        if 型 in ("整数", "小数") and 要 in ("整数", "小数"):
+            return f"(({self.C型(要)})({代码}))"
+        if 型 == "布尔" and 要 == "整数":
+            return 代码
+        if 型 == "空" and 要 in ("整数", "小数"):
+            return 代码
+        if 型.startswith("实例:") and 要.startswith("实例:"):
+            if self._是子类(型[3:], 要[3:]):
+                return f"(({self.C型(要)})({代码}))"
+            raise 后端不支持(
+                f"`{型[3:]}` 不是 `{要[3:]}` 的子类，不能这样当父类用")
+        if 型.startswith("实例:") and 要.startswith("协议:"):
+            类 = self.类.get(型[3:], {"方法": {}})
+            缺 = [m for m in self.协议[要[3:]]["方法"] if m not in 类["方法"]]
+            if 缺:
+                raise 后端不支持(
+                    f"`{型[3:]}` 当不了协议 `{要[3:]}`：缺方法 "
+                    + "、".join("`" + m + "`" for m in 缺),
+                    "协议是「必须全都会」，缺一个也不算")
+            return f"((void *)({代码}))"
+        if 型.startswith("协议:") and 要.startswith(("实例:", "协议:")):
+            return f"(({self.C型(要)})({代码}))"
+        raise 后端不支持(f"C 后端不会把「{型}」直接当「{要}」用（先收窄）")
+
+    def _是子类(self, 子, 父):
+        if 子 == 父:
+            return True
+        当 = self.类.get(子)
+        while 当 is not None and 当.get("父类"):
+            上 = 当["父类"]
+            if 上 == 父:
+                return True
+            当 = self.类.get(上)
+        return False
+
+    # -------------------------------------------------- 类
+
+    def _收类(self, n):
+        父名 = self.注解(n.父类)
+        if 父名 and 父名.startswith("实例:"):
+            父名 = 父名[3:]
+        类 = {
+            "编号": len(self.类),
+            "名": n.名,
+            "父类": 父名,
+            "字段": {},
+            "序": {},
+            "默认": {},
+            "方法": {},
+            "属性": {},
+            "宿主": {},
+            "节点": n,
+        }
+        if 父名:
+            上 = self.类.get(父名)
+            if 上 is None:
+                raise 后端不支持(
+                    f"`{n.名}` 的父类 `{父名}` 得是本文件里先定义的类")
+            类["字段"] = dict(上["字段"])
+            类["序"] = dict(上["序"])
+            类["默认"] = dict(上["默认"])
+            类["方法"] = dict(上["方法"])
+            类["属性"] = dict(上["属性"])
+            类["宿主"] = dict(上["宿主"])
+        for 成员 in n.成员:
+            if 成员.种类 == "字段":
+                型 = self.注解(成员.类型) or "任意"
+                类["序"][成员.名] = len(类["字段"])
+                类["字段"][成员.名] = 型
+                类["默认"][成员.名] = getattr(成员, "默认", None)
+            elif 成员.种类 == "属性":
+                型 = self.注解(成员.类型) or "任意"
+                类["属性"][成员.名] = {
+                    "类型": 型,
+                    "取": getattr(成员, "取", None),
+                    "设": getattr(成员, "设", None),
+                    "设参": getattr(成员, "设参", None),
+                    "编号": 类["编号"],
+                }
+                类["宿主"][成员.名] = 类["编号"]
+            elif 成员.种类 == "方法":
+                参数表 = []
+                for 参 in 成员.参数:
+                    型 = self.注解(参.get("类型"))
+                    if 型 is None:
+                        raise 后端不支持(
+                            f"`{n.名}.{成员.名}` 的参数 `{参['名']}` 要写类型")
+                    参数表.append((参["名"], 型))
+                返回 = self.注解(成员.返回类型) or "空"
+                if 成员.名 == "构造":
+                    返回 = "实例:" + n.名
+                elif 返回 == "空" and _有返回值(成员.体):
+                    返回 = "任意"
+                类["方法"][成员.名] = (返回, 参数表, 成员)
+        for 方法名, (返回, 参数表, 成员) in 类["方法"].items():
+            for 新名, 新型 in _自身字段(成员.体, dict(参数表)):
+                if 新名 not in 类["字段"]:
+                    类["序"][新名] = len(类["字段"])
+                    类["字段"][新名] = 新型
+                    类["默认"][新名] = None
+        self.类[n.名] = 类
+
+    def _类前置(self):
+        头 = []
+        for 枚 in self.枚举.values():
+            头.append(f"typedef struct {{ int64_t 标签; const char *名; "
+                      f"zy_值 载荷; }} zy_枚_{枚['编号']};")
+        头.append("")
+        if not self.类:
+            return 头
+        出 = list(头)
+        出.append(f"#define ZY_槽数 {max(1, len(self.方法槽))}")
+        for 类 in self.类.values():
+            i = 类["编号"]
+            出.append(f"typedef struct zyc_{i} zyc_{i};")
+            出.append("")
+            字段 = ["    const zy_类 *类型;"]
+            for 名, 型 in 类["字段"].items():
+                字段.append(f"    {self.C型(型)} f{类['序'][名]};   /* {名} */")
+            出.append("struct zyc_%d {   /* 类 %s */" % (i, 类["名"]))
+            出.extend(字段)
+            出.append("};")
+            出.append(f"static void *zyc_{i}_槽[ZY_槽数];")
+            出.append(f"static const char *zyc_{i}_文(zyc_{i} *自己);")
+            出.append(f'static const zy_类 zyc_{i}_类 = {{"{类["名"]}", '
+                      f"zyc_{i}_槽, ZY_槽数, "
+                      f"(const char *(*)(void *))zyc_{i}_文}};")
+            出.append("")
+            for 名, 信息 in 类["属性"].items():
+                if 信息["编号"] != i:
+                    continue
+                型C = self.C型(信息["类型"])
+                出.append(f"static {型C} zyc_{i}_p_{名}(zyc_{i} *自己);")
+                if 信息["设"]:
+                    出.append(f"static void zyc_{i}_s_{名}(zyc_{i} *自己, "
+                              f"{型C} 值);")
+            出.append("")
+        return 出
+
+    def _生成类(self):
+        for 类 in self.类.values():
+            self._生成一个类(类)
+        出 = ["static void zyc_注册(void) {"]
+        for 类 in self.类.values():
+            i = 类["编号"]
+            出.append(f"    zy_根(zyc_{i}_槽, sizeof zyc_{i}_槽);")
+        for 类 in self.类.values():
+            i = 类["编号"]
+            for 名, (返回, 参数表, 成员) in 类["方法"].items():
+                if 名 == "构造" or 名 not in self.方法槽:
+                    continue
+                出.append(f"    zyc_{i}_槽[{self.方法槽[名]}] = "
+                          f"(void *)zyc_{i}_m_{名};")
+        出.append("}")
+        self.类码.extend(出)
+        self.类码.append("")
+
+    def _生成一个类(self, 类):
+        i = 类["编号"]
+        出 = []
+        出.append(f"static void zyc_{i}_默认(zyc_{i} *自己) {{   /* 字段默认值 */")
+        for 字段名, 型 in 类["字段"].items():
+            默认 = 类["默认"].get(字段名)
+            字 = 基础默认.get(型, "0")
+            if (默认 is not None and 默认.种类 == "取成员"
+                    and 默认.对象.种类 == "标识符"
+                    and 默认.对象.名 in self.枚举):
+                字 = self.枚举值(默认.对象.名, 默认.名)
+            elif 默认 is not None and 默认.种类 == "常量":
+                值 = 默认.值
+                if isinstance(值, bool):
+                    字 = "1" if 值 else "0"
+                elif isinstance(值, (int, float)):
+                    字 = repr(值) if isinstance(值, float) else str(值)
+                elif isinstance(值, str):
+                    字 = C串(值)
+            出.append(f"    自己->f{类['序'][字段名]} = {字};   /* {字段名} */")
+        出.append("}")
+        出.append(f"static zyc_{i} *zyc_{i}_新(void) {{")
+        出.append(f"    zyc_{i} *自己 = (zyc_{i} *)malloc(sizeof(zyc_{i}));")
+        出.append("    memset(自己, 0, sizeof *自己);")
+        出.append(f"    自己->类型 = &zyc_{i}_类;")
+        出.append(f"    zyc_{i}_默认(自己);")
+        出.append("    return 自己;")
+        出.append("}")
+        出.append("")
+
+        出.append(f"static const char *zyc_{i}_文(zyc_{i} *自己) {{")
+        for 子 in self.类.values():
+            if 子.get("父类") == 类["名"]:
+                j = 子["编号"]
+                出.append(f"    if (自己->类型 == &zyc_{j}_类) "
+                          f"return zyc_{j}_文((zyc_{j} *)自己);")
+        出.append("    zy_缓 b = zy_新缓();")
+        出.append(f"    zy_缓写(&b, {C串('<' + 类['名'] + ' ')}) ;")
+        序表 = sorted(类["序"].items(), key=lambda kv: kv[1])
+        if not 序表:
+            出.append('    zy_缓写(&b, "【】");')
+        else:
+            出.append('    zy_缓写(&b, "【");')
+            for 位, (字段名, 序) in enumerate(序表):
+                型 = 类["字段"][字段名]
+                if 位:
+                    出.append('    zy_缓写(&b, "，");')
+                出.append(f"    zy_缓写(&b, {C串('“' + 字段名 + '”：')});")
+                if 型 == "空":
+                    出.append('    zy_缓写(&b, "空");')
+                elif 型.startswith("实例:"):
+                    出.append(f"    zy_缓写(&b, {C串(型[3:])});")
+                else:
+                    出.append(f"    zy_缓写(&b, zy_值文本({self.到值(f'自己->f{序}', 型)}));")
+            出.append('    zy_缓写(&b, "】");')
+        出.append('    zy_缓写(&b, ">");')
+        出.append("    return zy_缓取(&b);")
+        出.append("}")
+        出.append("")
+
+        for 方法名, (返回, 参数表, 成员) in 类["方法"].items():
+            是构造 = 方法名 == "构造"
+            头参 = "void *自己"
+            参码 = [头参]
+            for 参名, 型 in 参数表:
+                参码.append(f"{self.C型(型)} {self.新号(参名)}")
+            签名 = (f"static {self.C型(返回) if 返回 != '空' else 'void'} "
+                    f"zyc_{i}_m_{方法名}({', '.join(参码)})")
+            if 是构造:
+                返回 = "实例:" + 类["名"]
+                签名 = (f"static zyc_{i} *zyc_{i}_m_{方法名}"
+                        f"({', '.join(参码)})")
+            行 = self._方法体(类, 参码[1:], 参数表, 成员.体, 返回, True)
+            出.append(签名 + " {")
+            出.extend(行)
+            出.append("}")
+            出.append("")
+
+        for 名, 信息 in 类["属性"].items():
+            if 信息["编号"] != i:
+                continue
+            型 = 信息["类型"]
+            型C = self.C型(型)
+            if 信息["取"] is not None:
+                行 = self._方法体(类, [], [], 信息["取"], 型, True)
+                出.append(f"static {型C} zyc_{i}_p_{名}(zyc_{i} *自己) {{")
+                出.extend(行)
+                出.append("}")
+                出.append("")
+            if 信息["设"] is not None:
+                设参 = 信息["设参"] or "值"
+                行 = self._方法体(类, [f"{型C} 值"], [(设参, 型)],
+                                  信息["设"], "空", True)
+                出.append(f"static void zyc_{i}_s_{名}(zyc_{i} *自己, "
+                          f"{型C} 值) {{")
+                出.extend(行)
+                出.append("}")
+                出.append("")
+        self.类码 = self.类码 + 出
+
+    def _方法体(self, 类, 参码, 参数表, 体, 返回, 有自己):
+        """生成一个方法/构造/属性访问器的函数体。"""
+        i = 类["编号"]
+        旧变, 旧返, 旧缩 = dict(self.变量), self.返回型, self.缩进
+        旧栈, 旧界 = list(self.收尾栈), list(self.循环界)
+        旧类 = getattr(self, "当前类", None)
+        self.变量 = {}
+        self.返回型 = 返回
+        self.缩进 = 1
+        self.收尾栈, self.循环界 = [], []
+        self.当前类 = 类
+        行 = []
+        if 有自己:
+            自己码 = f"((zyc_{i} *)(自己))"
+            self.变量["自身"] = [自己码, "实例:" + 类["名"]]
+        for (参名, 型), C参 in zip(参数表, 参码):
+            self.变量[参名] = [C参.split()[-1], 型]
+        try:
+            self._预声明(体, 行)
+            for s in 体:
+                行.extend(self.语句(s))
+            if 返回.startswith("实例:"):
+                行.append("    return 自己;")
+            elif 返回 == "任意":
+                行.append("    return zy_值整(0);")
+            elif 返回 != "空":
+                行.append("    " + f"return {基础默认.get(返回, '0')};")
+            elif 类["方法"] and False:
+                pass
+        finally:
+            self.变量, self.返回型, self.缩进 = 旧变, 旧返, 旧缩
+            self.收尾栈, self.循环界 = 旧栈, 旧界
+            self.当前类 = 旧类
+        if 返回 == "空" and 类 is not None:
+            pass
+        return 行
+
+    def _自身调用(self, 名, e, 类):
+        方法 = 类["方法"].get(名)
+        if 方法 is None:
+            raise 后端不支持(f"类 `{类['名']}` 没有方法 `{名}`")
+        返回, 参数表 = 方法[0], 方法[1]
+        实参 = []
+        for i, 参 in enumerate(e.参数):
+            代码, 型 = self.式(参)
+            要 = 参数表[i][1] if i < len(参数表) else None
+            实参.append(self.到型(代码, 型, 要) if 要 else 代码)
+        i = 类["编号"]
+        参型 = ", ".join(self.C型(型) for _, 型 in 参数表)
+        返回C = self.C型(返回) if 返回 != "空" else "void"
+        指针 = f"{返回C} (*)(void *{', ' if 参型 else ''}{参型})"
+        码 = (f"(({指针})((zy_头 *)(自己))->类型->方法[{self.方法槽[名]}])"
+              f"((void *)(自己){', ' if 实参 else ''}{', '.join(实参)})")
+        return 码, 返回
+
+    def _父构造(self, e, 父类):
+        i = 父类["编号"]
+        构造 = 父类["方法"].get("构造")
+        if 构造 is None:
+            return "0", "空"
+        返回, 参数表, 成员 = 构造
+        实参 = []
+        for k, 参 in enumerate(e.参数):
+            代码, 型 = self.式(参)
+            要 = 参数表[k][1] if k < len(参数表) else None
+            实参.append(self.到型(代码, 型, 要) if 要 else 代码)
+        return (f"zyc_{i}_m_构造((zyc_{i} *)(自己)"
+                f"{', ' if 实参 else ''}{', '.join(实参)})"), "空"
+
+    def _造对象(self, e, 类):
+        i = 类["编号"]
+        构造 = 类["方法"].get("构造")
+        if 构造 is None:
+            return f"zyc_{i}_新()", "实例:" + 类["名"]
+        返回, 参数表, 成员 = 构造
+        实参 = []
+        for i2, 参 in enumerate(e.参数):
+            代码, 型 = self.式(参)
+            要 = 参数表[i2][1] if i2 < len(参数表) else None
+            实参.append(self.到型(代码, 型, 要) if 要 else 代码)
+        return (f"zyc_{i}_m_构造(zyc_{i}_新()"
+                f"{', ' if 实参 else ''}{', '.join(实参)})"), "实例:" + 类["名"]
+
+# ---------------------------------------------------------------- 内置
+
+
+# 生成器需要、但运行库里没有的补丁函数（只在用到时拼进 C 源）
+辅助C = r"""
+/* ---------------- 生成器补丁：容器等值 / 字典条目 / 字典并 ---------------- */
+
+static int zy_列表等(zy_列表 *a, zy_列表 *b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    if (a->n != b->n) return 0;
+    for (int64_t i = 0; i < a->n; i++)
+        if (!zy_同值(a->a[i], b->a[i])) return 0;
+    return 1;
+}
+
+static int zy_元组等(zy_元组 *a, zy_元组 *b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    if (a->n != b->n) return 0;
+    for (int64_t i = 0; i < a->n; i++)
+        if (!zy_同值(a->a[i], b->a[i])) return 0;
+    return 1;
+}
+
+static void zy_字典并(zy_字典 *d, zy_字典 *b) {
+    zy_列表 *键 = zy_字典键(b);
+    for (int64_t i = 0; i < 键->n; i++) {
+        zy_值 k = 键->a[i];
+        zy_字典增(d, k, zy_字典取(b, k));
+    }
+}
+
+static zy_列表 *zy_字典条目(zy_字典 *d) {
+    zy_列表 *键 = zy_字典键(d);
+    zy_列表 *出 = zy_列表新();
+    for (int64_t i = 0; i < 键->n; i++) {
+        zy_值 项[2];
+        项[0] = 键->a[i];
+        项[1] = zy_字典取(d, 键->a[i]);
+        zy_列表增(出, zy_值元组(zy_元组造(2, 项)));
+    }
+    return 出;
+}
+
+static zy_列表 *zy_列表倒(zy_列表 *l) {
+    zy_列表 *出 = zy_列表复(l);
+    zy_列表反(出);
+    return 出;
+}
+"""
+
+
+# ---------------------------------------------------------------- 高阶函数
+
+闭包辅助C = r"""
+/* -------------- 高阶函数：映射 / 筛选 / 归约 / 带键排序 -------------- */
+
+typedef zy_值 (*zy_闭型)(void *环, zy_值 甲, zy_值 乙);
+
+static zy_列表 *zy_映射(zy_列表 *l, zy_闭型 f, void *环) {
+    zy_列表 *出 = zy_列表新();
+    for (int64_t i = 0; i < l->n; i++)
+        zy_列表增(出, f(环, l->a[i], (zy_值){0}));
+    return 出;
+}
+
+static zy_列表 *zy_筛选(zy_列表 *l, zy_闭型 f, void *环) {
+    zy_列表 *出 = zy_列表新();
+    for (int64_t i = 0; i < l->n; i++)
+        if (zy_布值(f(环, l->a[i], (zy_值){0}))) zy_列表增(出, l->a[i]);
+    return 出;
+}
+
+static zy_值 zy_归约(zy_列表 *l, zy_闭型 f, zy_值 初, int 有初, void *环) {
+    zy_值 累计 = 初;
+    int64_t 起 = 0;
+    if (!有初) {
+        if (l->n == 0) zy_致命("空列表做 `归约` 必须给初值");
+        累计 = l->a[0];
+        起 = 1;
+    }
+    for (int64_t i = 起; i < l->n; i++) 累计 = f(环, 累计, l->a[i]);
+    return 累计;
+}
+
+static zy_列表 *zy_排序副(zy_列表 *l, int 倒序) {
+    zy_列表 *r = zy_列表复(l);
+    zy_列表排(r, 倒序);
+    return r;
+}
+
+static zy_列表 *zy_排序键副(zy_列表 *l, int 倒序, zy_闭型 f, void *环) {
+    zy_列表 *r = zy_列表复(l);
+    int64_t n = r->n;
+    if (n < 2) return r;
+    zy_值 *键 = (zy_值 *)malloc(sizeof(zy_值) * (size_t)n);
+    if (!键) zy_致命("内存不够");
+    for (int64_t i = 0; i < n; i++) 键[i] = f(环, r->a[i], (zy_值){0});
+    zy_按键排(r, 键, n, 倒序);
+    free(键);
+    return r;
+}
+"""
+
+
+def _没这个内置函数(名):
+    if 名 in ("试转整数", "试转小数"):
+        return "任意"
+    return 后端不支持(f"C 后端还没有内置函数 `{名}`")
+
+
+内置返回型表 = {
+    "长度": "整数",
+    "求和": "任意",
+    "最大值": "任意",
+    "最小值": "任意",
+    "最大": "任意",
+    "最小": "任意",
+    "平均值": "小数",
+    "平均": "小数",
+    "取整": "整数",
+    "向下取整": "整数",
+    "向上取整": "整数",
+    "四舍五入": "小数",
+    "随机整数": "整数",
+    "随机小数": "小数",
+    "随机选择": "任意",
+    "随机打乱": "列表",
+    "输入": "文本",
+    "读取行": "文本",
+    "类型": "文本",
+    "文本": "文本",
+    "整数": "整数",
+    "小数": "小数",
+    "布尔": "布尔",
+    "范围": "列表",
+    "区间": "列表",
+    "列表": "列表",
+    "元组": "元组",
+    "字典": "字典",
+    "反转": "列表",
+    "是否空": "布尔",
+    "同一": "布尔",
+    "兜底": "任意",
+    "断言": "空",
+    "退出": "空",
+    "显示": "空",
+    "检视": "文本",
+}
+
+
+def 内置返回型(名, n, 生成器):
+    if 名 in ("区间", "范围"):
+        return "列表<整数>"
+    if 名 in ("反转", "随机打乱", "排序", "去重", "拷贝"):
+        return 生成器.式型(n.参数[0]) if n.参数 else "列表"
+    if 名 in ("映射", "筛选"):
+        return "列表"
+    if 名 == "归约":
+        return 生成器.式型(n.参数[1]) if len(n.参数) > 1 else "任意"
+    if 名 in ("试转整数", "试转小数"):
+        return "任意"
+    if 名 == "兜底":
+        if len(n.参数) > 1:
+            return 生成器.式型(n.参数[1])
+        return 生成器.式型(n.参数[0]) if n.参数 else "任意"
+    if 名 in 内置返回型表:
+        return 内置返回型表[名]
+    if 名 == "绝对值":
+        return 生成器.式型(n.参数[0]) if n.参数 else "整数"
+    if 名 == "列表":
+        return 生成器.式型(n) if n.参数 else "列表"
+    if 名 == "集合":
+        if not n.参数:
+            return "集合"
+        内 = 生成器.式型(n.参数[0])
+        if 内.startswith("列表<"):
+            return f"集合<{内[3:-1]}>"
+        if 内.startswith("集合"):
+            return 内
+        return "集合"
+    if 名 in ("试转整数", "试转小数"):
+        return "任意"
+    if 名 in ("试转整数", "试转小数"):
+        return "任意"
+    raise _没这个内置函数(名)
+
+
+def _参值表(g, e):
+    参 = []
+    for a in e.参数:
+        代码, 型 = g.式(a)
+        参.append((代码, 型))
+    return 参, [g.到值(码, 型) for 码, 型 in 参]
+
+
+def 内置调用(名, e, g):
+    参, 参值 = _参值表(g, e)
+
+    if 名 in ("试转整数", "试转小数"):
+        码, 型 = 参[0]
+        文码 = g.到文(码, 型)
+        函数 = "zy_试整" if 名 == "试转整数" else "zy_试小"
+        return f"{函数}({文码})", "任意"
+
+    if 名 in ("位与", "位或", "位异或", "左移", "右移"):
+        符 = {"位与": "&", "位或": "|", "位异或": "^",
+              "左移": "<<", "右移": ">>"}[名]
+        左码, 左型 = 参[0]
+        右码, 右型 = 参[1]
+        if 左型 == "整数" and 右型 == "整数":
+            return f"(({左码}) {符} ({右码}))", "整数"
+        return (f'zy_值算({self.到值(左码, 左型)}, '
+                f'{self.到值(右码, 右型)}, "{符}")'), "任意"
+
+    if 名 == "取反":
+        码, 型 = 参[0]
+        if 型 == "整数":
+            return f"(~({码}))", "整数"
+        return f"zy_整值(~zy_整值({self.到值(码, 型)}))", "整数"
+
+    if 名 == "集合":
+        if not 参:
+            return "zy_集合新()", "集合"
+        代码, 型 = 参[0]
+        if 型.startswith("列表"):
+            return (f"zy_集合造(({代码})->n, ({代码})->a)",
+                    "集合<" + (元素型(型) or "任意") + ">")
+        if 型.startswith("元组"):
+            return (f"zy_集合造(({代码})->n, ({代码})->a)", "集合")
+        if 型 == "文本":
+            return (f"zy_集合造(zy_文拆字({代码})->n, zy_文拆字({代码})->a)",
+                    "集合<文本>")
+        if 型.startswith("集合"):
+            return f"zy_集合复({代码})", 型
+        raise 后端不支持(f"`集合` 收不了「{型}」，先转成列表")
+
+    if 名 == "长度":
+        代码, 型 = 参[0]
+        if 型 == "文本":
+            return f"zy_文长({代码})", "整数"
+        if 型.startswith("列表"):
+            return f"((zy_列表 *)({代码}))->n", "整数"
+        if 型.startswith("字典"):
+            return f"((zy_字典 *)({代码}))->n", "整数"
+        if 型.startswith("元组"):
+            return f"((zy_元组 *)({代码}))->n", "整数"
+        if 型.startswith("集合"):
+            return f"((zy_字典 *)({代码}))->n", "整数"
+        if 型 == "任意":
+            return f"zy_量值({参值[0]})", "整数"
+        raise 后端不支持(f"C 后端不会量「{型}」的长度")
+    if 名 == "文本":
+        return g.到文(*参[0]), "文本"
+    if 名 == "整数":
+        代码, 型 = 参[0]
+        if 型 == "任意":
+            return f"zy_狭整({代码})", "整数"
+        if 型 == "文本":
+            return f"zy_文整数({代码})", "整数"
+        return f"((int64_t)({代码}))", "整数"
+    if 名 == "小数":
+        代码, 型 = 参[0]
+        if 型 == "任意":
+            return f"zy_狭小({代码})", "小数"
+        if 型 == "文本":
+            return f"zy_文小数({代码})", "小数"
+        return f"((double)({代码}))", "小数"
+    if 名 == "布尔":
+        代码, 型 = 参[0]
+        if 型 == "任意":
+            return f"zy_狭布({代码})", "布尔"
+        return f"(({代码}) != 0)", "布尔"
+    if 名 == "类型":
+        代码, 型 = 参[0]
+        if 型 and 型.replace("（带载荷）", "") in g.枚举:
+            return C串(型.replace("（带载荷）", "")), "文本"
+        return f"zy_值型名({g.到值(代码, 型)})", "文本"
+    if 名 == "检视":
+        return f"zy_值文本({g.到值(*参[0])})", "文本"
+    if 名 == "绝对值":
+        代码, 型 = 参[0]
+        if 型 == "小数":
+            return f"fabs({代码})", "小数"
+        return f"({代码} < 0 ? zy_整反({代码}) : ({代码}))", "整数"
+    if 名 == "取整":
+        return f"((int64_t)({参[0][0]}))", "整数"
+    if 名 == "向下取整":
+        return f"((int64_t)floor({参[0][0]}))", "整数"
+    if 名 == "向上取整":
+        return f"((int64_t)ceil({参[0][0]}))", "整数"
+    if 名 == "四舍五入":
+        代码 = 参[0][0]
+        位 = 参[1][0] if len(参) > 1 else "0"
+        return f"zy_四舍五入值({代码}, {位})", "小数"
+    if 名 in ("范围", "区间"):
+        起 = 参[0][0]
+        止 = 参[1][0] if len(参) > 1 else "0"
+        return f"zy_区间({起}, {止})", "列表<整数>"
+    if 名 == "随机整数":
+        return f"zy_随机整数({参[0][0]}, {参[1][0]})", "整数"
+    if 名 == "随机小数":
+        return f"zy_随机小数({参[0][0]}, {参[1][0]})", "小数"
+    if 名 == "随机选择":
+        return f"zy_随机选择({参[0][0]})", "任意"
+    if 名 == "随机打乱":
+        return f"zy_随机打乱({参[0][0]})", 参[0][1]
+    if 名 == "输入":
+        提示 = 参[0][0] if 参 else '""'
+        return f"zy_问行({提示})", "文本"
+    if 名 == "读取行":
+        return "zy_读行()", "文本"
+    if 名 in ("求和",):
+        return f"zy_求和值({参[0][0]})", "任意"
+    if 名 in ("最大值", "最大"):
+        return f"zy_最值({参[0][0]}, 1)", "任意"
+    if 名 in ("最小值", "最小"):
+        return f"zy_最值({参[0][0]}, 0)", "任意"
+    if 名 in ("平均值", "平均"):
+        return f"zy_平均值({参[0][0]})", "小数"
+    if 名 == "反转":
+        return f"zy_列表倒({参[0][0]})", 参[0][1]
+    if 名 == "是否空":
+        代码, 型 = 参[0]
+        if 型 == "文本":
+            return f"(({代码})[0] == 0)", "布尔"
+        if 型.startswith("列表"):
+            return f"(({代码})->n == 0)", "布尔"
+        if 型.startswith("字典"):
+            return f"(({代码})->n == 0)", "布尔"
+        if 型.startswith("元组"):
+            return f"(({代码})->n == 0)", "布尔"
+        raise 后端不支持(f"C 后端不会判「{型}」是否空")
+    if 名 == "同一":
+        return f"zy_同值({参值[0]}, {参值[1]})", "布尔"
+    if 名 == "兜底":
+        甲码, 甲型 = 参[0]
+        if len(参) < 2:
+            raise 后端不支持("`兜底` 要两个参数：可能为空的值 + 兜底值")
+        兜码, 兜型 = 参[1]
+        if 甲型 != "任意":
+            return f"({甲码})", 甲型
+        域 = {"整数": "i", "小数": "d", "布尔": "b", "文本": "s"}.get(兜型)
+        if 域 is None:
+            raise 后端不支持(
+                f"`兜底` 的后备值要是 整数/小数/布尔/文本，这里是「{兜型}」")
+        return (f"((({甲码}).kind == ZY_空 ? ({兜码}) : ({甲码}).{域}))", 兜型)
+    raise _没这个内置函数(名)
+
+
+列表增名 = {"追加", "后追加", "append", "添加", "加入", "push", "extend"}
+列表弹名 = {"弹出", "pop"}
+
+
+def 内置方法(名, 对象, 对象型, e, g):
+    """列表 / 字典 / 文本 / 元组 的成员方法。"""
+    参, 参值 = _参值表(g, e)
+
+    if 对象型.startswith("列表"):
+        元素 = 元素型(对象型)
+        if 名 in ("追加", "append", "添加", "加入", "push", "后追加"):
+            return f"zy_列表增({对象}, {参值[0]}), zy_值整(0)", "空"
+        if 名 == "扩展" or 名 == "extend":
+            return f"zy_列表扩({对象}, {参[0][0]}), zy_值整(0)", "空"
+        if 名 in 列表弹名:
+            if 参:
+                return f"zy_列表弹({对象}, 1, {参[0][0]})", "任意"
+            return f"zy_列表弹({对象}, 0, 0)", "任意"
+        if 名 in ("插入", "insert"):
+            return (f"zy_列表插({对象}, {参[0][0]}, {参值[1]}), "
+                    f"zy_值整(0)"), "空"
+        if 名 in ("清除", "清空", "clear"):
+            return f"zy_列表清({对象}), zy_值整(0)", "空"
+        if 名 in ("反转", "reverse"):
+            return f"zy_列表反({对象}), zy_值整(0)", "空"
+        if 名 == "后反转":
+            return f"zy_列表反({对象}), zy_值整(0)", "空"
+        if 名 in ("排序", "sort"):
+            if 参:
+                return (f"zy_列表排({对象}, 0), zy_值整(0)"), "空"
+            return f"zy_列表排({对象}, 0), zy_值整(0)", "空"
+        if 名 == "后排序":
+            return f"zy_列表排({对象}, 1), zy_值整(0)", "空"
+        if 名 in ("包含", "contains"):
+            return f"zy_列表含({对象}, {参值[0]})", "布尔"
+        if 名 in ("查找", "index"):
+            return f"zy_列表找({对象}, {参值[0]})", "整数"
+        if 名 in ("计数", "count"):
+            return f"zy_列表数({对象}, {参值[0]})", "整数"
+        if 名 in ("移除", "remove"):
+            return f"zy_列表移({对象}, {参值[0]}), zy_值整(0)", "空"
+        if 名 in ("复制", "copy"):
+            return f"zy_列表复({对象})", 对象型
+        if 名 == "连接":
+            隔 = 参[0][0] if 参 else '""'
+            return f"zy_连接文({对象}, {隔})", "文本"
+        if 名 in ("长度", "len"):
+            return f"(({对象})->n)", "整数"
+        raise 后端不支持(f"C 后端还没有列表方法 `{名}`")
+
+    if 对象型 == "集合" or 对象型.startswith("集合<"):
+        if 名 in ("增", "添加", "加", "加入", "add"):
+            return f"zy_集合增({对象}, {参值[0]}), zy_值整(0)", "空"
+        if 名 in ("含", "包含", "has"):
+            return f"zy_集合含({对象}, {参值[0]})", "布尔"
+        if 名 in ("移除", "删", "删除", "remove"):
+            return f"zy_集合删({对象}, {参值[0]}), zy_值整(0)", "空"
+        if 名 in ("清空", "清除", "clear"):
+            return f"zy_字典清({对象}), zy_值整(0)", "空"
+        if 名 in ("复制", "copy"):
+            return f"zy_集合复({对象})", 对象型
+        if 名 in ("长度", "len"):
+            return f"(({对象})->n)", "整数"
+        raise 后端不支持(f"C 后端还没有集合方法 `{名}`")
+
+    if 对象型.startswith("字典"):
+        内 = (对象型[3:-1] if 对象型.startswith("字典<")
+              else "任意，任意").replace(",", "，")
+        键型 = 内.split("，")[0].strip() if "，" in 内 else "任意"
+        值型 = 内.split("，")[-1].strip() if "，" in 内 else "任意"
+        if 名 in ("键", "keys"):
+            return f"zy_字典键({对象})", "列表"
+        if 名 in ("值", "values"):
+            return f"zy_字典值({对象})", "列表"
+        if 名 in ("条目", "items"):
+            return (f"zy_字典条目({对象})",
+                    f"列表<元组<{键型}，{值型}>>")
+        if 名 in ("含", "包含", "has"):
+            return f"zy_字典含({对象}, {参值[0]})", "布尔"
+        if 名 in ("移除", "删除", "remove"):
+            return f"zy_字典删({对象}, {参值[0]}), zy_值整(0)", "空"
+        if 名 in ("清除", "清空", "clear"):
+            return f"zy_字典清({对象}), zy_值整(0)", "空"
+        if 名 in ("复制", "copy"):
+            return f"zy_字典复({对象})", 对象型
+        if 名 in ("取值", "get"):
+            默认 = 参值[1] if len(参值) > 1 else "zy_值整(0)"
+            取 = f"zy_字典取值({对象}, {参值[0]}, {默认})"
+            return g.取值到型(取, 值型), 值型
+        if 名 in ("设置", "update"):
+            if 参[0][1].startswith("字典"):
+                return f"zy_字典并({对象}, {参[0][0]}), zy_值整(0)", "空"
+            return f"zy_字典增({对象}, {参值[0]}, {参值[1]}), zy_值整(0)", "空"
+        if 名 in ("长度", "len"):
+            return f"(({对象})->n)", "整数"
+        raise 后端不支持(f"C 后端还没有字典方法 `{名}`")
+
+    if 对象型 == "文本":
+        if 名 in ("长度", "len"):
+            return f"zy_文长({对象})", "整数"
+        if 名 in ("去空白", "strip"):
+            return f"zy_文去空({对象}, 1, 1)", "文本"
+        if 名 in ("去左空白", "lstrip"):
+            return f"zy_文去空({对象}, 1, 0)", "文本"
+        if 名 in ("去右空白", "rstrip"):
+            return f"zy_文去空({对象}, 0, 1)", "文本"
+        if 名 in ("分割", "split"):
+            if not 参:
+                return f"zy_文分割空白({对象})", "列表<文本>"
+            return f"zy_文分割({对象}, {参[0][0]})", "列表<文本>"
+        if 名 in ("分割行", "splitlines"):
+            return f"zy_文分割行({对象})", "列表<文本>"
+        if 名 in ("替换", "replace"):
+            return f"zy_文替({对象}, {参[0][0]}, {参[1][0]})", "文本"
+        if 名 in ("查找", "find", "index"):
+            return f"zy_文找({对象}, {参[0][0]})", "整数"
+        if 名 in ("包含", "contains"):
+            return f"zy_文含({对象}, {参[0][0]})", "布尔"
+        if 名 in ("开头", "startswith"):
+            return f"zy_文头({对象}, {参[0][0]})", "布尔"
+        if 名 in ("结尾", "endswith"):
+            return f"zy_文尾({对象}, {参[0][0]})", "布尔"
+        if 名 in ("重复", "repeat"):
+            return f"zy_文复({对象}, {参[0][0]})", "文本"
+        if 名 in ("补齐", "ljust", "rjust"):
+            宽 = 参[0][0] if 参 else "0"
+            填 = 参[1][0] if len(参) > 1 else '" "'
+            if 名 == "ljust":
+                右 = "0"
+            elif 名 == "rjust":
+                右 = "1"
+            elif len(参) > 2 and e.参数[2].种类 == "常量":
+                右 = "0" if e.参数[2].值 == "左" else "1"
+            else:
+                右 = "1"
+            return f"zy_文补({对象}, {宽}, {填}, {右})", "文本"
+        if 名 in ("大写", "upper"):
+            return f"zy_文大小({对象}, 1)", "文本"
+        if 名 in ("小写", "lower"):
+            return f"zy_文大小({对象}, 0)", "文本"
+        raise 后端不支持(f"C 后端还没有文本方法 `{名}`")
+
+    if 对象型.startswith("元组"):
+        内 = 对象型[3:-1] if 对象型.startswith("元组<") else ""
+        元 = [x.strip() for x in 内.split("，")] if 内 else []
+        if 名 in ("长度", "len"):
+            return f"(({对象})->n)", "整数"
+        if 名 in ("查找", "index"):
+            return f"zy_元组找({对象}, {参值[0]})", "整数"
+        raise 后端不支持(f"C 后端还没有元组方法 `{名}`")
+
+    raise 后端不支持(f"C 后端不会对「{对象型}」调 `{名}`")
+
+
+
+# ---------------------------------------------------------------- 入口
+
+
+def 生成(树, 文件="<未知>", 源码=""):
+    return 生成器(树, 文件, 源码).生成()
+
+
+def 构建(树, 文件="<未知>", 源码="", 输出=None, 调试=False,
+         允许溢出=False, 不检查=False, 资源=None, 无控制台=False):
+    gcc = 找编译器()
+    if gcc is None:
+        raise 后端不支持("没找到 C 编译器（gcc）")
+
+    码 = 生成(树, 文件, 源码)
+    if 输出:
+        基 = 输出[:-4] if 输出.lower().endswith(".exe") else 输出
+    else:
+        基 = os.path.splitext(文件)[0]
+    C文件 = 基 + ".c"
+    可执行 = 基 + (".exe" if os.name == "nt" else "")
+    _父 = os.path.dirname(C文件)
+    if _父 and not os.path.isdir(_父):
+        os.makedirs(_父, exist_ok=True)      # --输出 指到还不存在的子目录
+    with open(C文件, "w", encoding="utf-8", newline="\n") as f:
+        f.write(码)
+
+    import tempfile
+    目 = tempfile.mkdtemp(prefix="zy_build_")
+    临基 = os.path.join(目, "zy")
+    临C = 临基 + ".c"
+    临exe = 临基 + (".exe" if os.name == "nt" else "")
+    with open(临C, "w", encoding="utf-8", newline="\n") as f:
+        f.write(码)
+    参数 = [gcc, "-O2", "-o", 临exe, 临C, "-lm"]
+    if "_ZY_图像" in 码:
+        参数.append("-lz")           # 图像模块要 zlib（PNG 的 DEFLATE）
+    if 资源 and os.path.isfile(资源):
+        参数.append(资源)          # windres 编出来的图标 / 版本信息
+    if 无控制台 and os.name == "nt":
+        参数.append("-mwindows")
+    if not 允许溢出:
+        参数.insert(1, "-DZY_溢出允许=0")
+    else:
+        参数.insert(1, "-DZY_溢出允许=1")
+    r = subprocess.run(参数, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace")
+    if r.returncode != 0:
+        痕迹 = 临C
+        try:
+            if os.path.exists(临C):
+                os.remove(临C)
+        except OSError:
+            pass
+        raise 后端不支持("gcc 编译失败（" + 痕迹 + "）：\n"
+                         + (r.stderr or r.stdout))
+    if not os.path.exists(临exe):
+        raise 后端不支持("gcc 说成功了，却没生成可执行文件：" + 临exe)
+    try:
+        os.replace(临exe, 可执行)
+    except OSError:
+        # 临时目录在 /tmp、目标在别的挂载点时，跨设备 rename 会 EXDEV（Linux 常见）
+        import shutil as _shutil
+        _shutil.move(临exe, 可执行)
+    try:
+        os.remove(临C)
+        os.rmdir(目)
+    except OSError:
+        pass
+    return 可执行, C文件, gcc

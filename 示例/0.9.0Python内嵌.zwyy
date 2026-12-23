@@ -1,0 +1,37 @@
+# 幼雅 0.9.0 · Python 内嵌（只能 `幼雅 运行`，不能构建）
+# 记不住幼雅语法的那一段，交给 Python 跑：每段前写一行 声明，py 起、end 止
+
+生命 = 150
+
+声明
+py
+import json
+import math
+合计 = 生命 + 1
+圆面积 = round(math.pi * 3 ** 2, 2)
+文本 = json.dumps({"生命": 生命, "合计": 合计}, ensure_ascii=False)
+end
+
+显示 "合计：{合计}"
+显示 "圆面积：{圆面积}"
+显示 文本
+
+# 返回值也能量回来（Python 的标准库、第三方库全都直接 import）
+定义 掷骰（种子：整数）-> 任意：
+    声明
+    py
+    import random
+    random.seed(种子)
+    点数 = random.randint(1, 6)
+    end
+    返回 点数
+
+显示 "掷骰：{掷骰(7)}"
+
+# 搬不动的对象会包成 Python对象，只能拿着 / 显示 / 传回 py 块
+声明
+py
+import re
+模式 = re.compile("\\d+")
+end
+显示 模式

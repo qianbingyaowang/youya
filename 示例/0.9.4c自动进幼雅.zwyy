@@ -1,0 +1,20 @@
+# 幼雅 0.9.4 示例：c 段里写的，幼雅直接就能用（不用再写 导出幼雅）
+# 原生：幼雅.py 构建 示例/0.9.4c自动进幼雅.zwyy --输出 D:\dev\tmp\c094.exe --运行
+
+声明
+c
+#include <stdio.h>
+
+/* 这些函数 / 变量 / 宏，完全没写 导出幼雅，幼雅这边照样能用 */
+long 平方(long x) { return x * x; }
+const char *问候(const char *谁) { return 谁; }
+void 报到(void) { printf("C 报到\n"); }
+static long 上限 = 99;
+#define 次数 7
+end
+
+显示 平方(7)
+显示 问候("青瓷")
+报到()
+显示 上限
+显示 次数

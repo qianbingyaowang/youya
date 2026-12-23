@@ -1,0 +1,144 @@
+{
+  "comments": {
+    "lineComment": "#"
+  },
+  "brackets": [
+    [
+      "【",
+      "】"
+    ],
+    [
+      "〈",
+      "〉"
+    ],
+    [
+      "（",
+      "）"
+    ],
+    [
+      "［",
+      "］"
+    ],
+    [
+      "(",
+      ")"
+    ],
+    [
+      "[",
+      "]"
+    ]
+  ],
+  "autoClosingPairs": [
+    {
+      "open": "【",
+      "close": "】"
+    },
+    {
+      "open": "〈",
+      "close": "〉"
+    },
+    {
+      "open": "（",
+      "close": "）"
+    },
+    {
+      "open": "［",
+      "close": "］"
+    },
+    {
+      "open": "(",
+      "close": ")"
+    },
+    {
+      "open": "[",
+      "close": "]"
+    },
+    {
+      "open": "“",
+      "close": "”"
+    },
+    {
+      "open": "\"",
+      "close": "\""
+    },
+    {
+      "open": "‘",
+      "close": "’"
+    }
+  ],
+  "surroundingPairs": [
+    {
+      "open": "【",
+      "close": "】"
+    },
+    {
+      "open": "〈",
+      "close": "〉"
+    },
+    {
+      "open": "（",
+      "close": "）"
+    },
+    {
+      "open": "［",
+      "close": "］"
+    },
+    {
+      "open": "(",
+      "close": ")"
+    },
+    {
+      "open": "[",
+      "close": "]"
+    },
+    {
+      "open": "“",
+      "close": "”"
+    },
+    {
+      "open": "\"",
+      "close": "\""
+    }
+  ],
+  "colorizedBracketPairs": [
+    [
+      "【",
+      "】"
+    ],
+    [
+      "〈",
+      "〉"
+    ],
+    [
+      "（",
+      "）"
+    ],
+    [
+      "(",
+      ")"
+    ],
+    [
+      "[",
+      "]"
+    ]
+  ],
+  "wordPattern": "[-\\w一-龥]+",
+  "indentationRules": {
+    "increaseIndentPattern": "[:：]\\s*$",
+    "decreaseIndentPattern": "^\\s*(再若|否则如果|否则|最后|情形|错误返回|最终)(?![\\w一-龥])"
+  },
+  "onEnterRules": [
+    {
+      "beforeText": "^\\s*#.*$",
+      "action": {
+        "indent": "none"
+      }
+    }
+  ],
+  "folding": {
+    "markers": {
+      "start": "^\\s*#\\s*region\\b",
+      "end": "^\\s*#\\s*endregion\\b"
+    }
+  }
+}

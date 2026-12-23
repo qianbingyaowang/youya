@@ -1,0 +1,23 @@
+# 幼雅 0.9.2 示例：声明 c，把 C 代码原样编进去
+# 原生：幼雅.py 构建 示例\0.9.2内嵌C.zwyy --输出 D:\dev\tmp\c092.exe --运行
+# 解释器跑不了，会明确说「`c` 块只能构建」——这是设计，不是 bug
+
+声明
+c
+#include <stdio.h>
+#include <string.h>
+
+/* 这就是纯 C，随便写；它在生成的 .c 最前面 */
+static long 平方(long x) {
+    return x * x;
+}
+end
+
+显示 "幼雅这边照样跑，两边同一个程序里"
+显示 7 * 7
+
+声明
+c
+/* 第二个 c 块也行，按出现顺序拼在后面 */
+static const char *标记(void) { return "来自第二段 C"; }
+end
