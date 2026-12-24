@@ -16,6 +16,7 @@
 import os
 import re
 import subprocess
+import sys
 
 from . import 运行时C as _运行时
 from .图像C import 图像C
@@ -35,9 +36,12 @@ class 后端不支持(Exception):
 
 
 编译器候选 = [
+    # Windows（本机开发环境优先）
     r"D:\dev\msys64\ucrt64\bin\gcc.exe",
     r"C:\msys64\ucrt64\bin\gcc.exe",
-    "gcc",
+    # Linux / macOS
+    "cc", "gcc", "clang",
+    "/usr/bin/cc", "/usr/bin/gcc", "/usr/bin/clang",
 ]
 
 
@@ -712,6 +716,15 @@ class 生成器:
             # 原生报错也要能指到「第几行」，顺手还能给调试器用
             return ["    " + f"zy_行 = {行};"] + 出
         return 出
+
+    def _句_预声明(self, s, 顶层=False):
+        # `预声明 非 …` 是给工具链看的承诺，不产 C 代码；
+        # 违规的 `声明 py` / `声明 c` 在语法层就被拦下了。
+        return []
+
+    def _句_特殊声明(self, s, 顶层=False):
+        # `特殊声明 幼儿` 只改报错口径，不产 C 代码。
+        return []
 
     def _句_py块(self, s, 顶层=False):
         raise 后端不支持(
@@ -3064,7 +3077,13 @@ def 构建(树, 文件="<未知>", 源码="", 输出=None, 调试=False,
          允许溢出=False, 不检查=False, 资源=None, 无控制台=False):
     gcc = 找编译器()
     if gcc is None:
-        raise 后端不支持("没找到 C 编译器（gcc）")
+        提示 = {
+            "nt": "装一个 MinGW-w64，或者把 gcc.exe 放进 PATH",
+            "darwin": "终端跑 `xcode-select --install` 装上 clang",
+        }.get(os.name if os.name == "nt" else
+              ("darwin" if sys.platform == "darwin" else "linux"),
+              "用包管理器装 gcc：Debian/Ubuntu 上 `sudo apt install build-essential`")
+        raise 后端不支持("没找到 C 编译器（cc / gcc / clang 都没有）。" + 提示)
 
     码 = 生成(树, 文件, 源码)
     if 输出:

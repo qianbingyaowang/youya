@@ -872,6 +872,15 @@ def _模块时间(I):
 
     def 延时(I2, 参, 标, 节点):
         _个(I2, 节点, 参, 1, 1, "延时")
+        # 睡之前先把自己已经写出去的内容刷干净：
+        # 否则「显示 → 时间.延时(5)」在管道 / IDE 下看着像卡死，
+        # 五秒之后才一起冒出来。
+        for 流 in (getattr(I2, "输出流", None), getattr(I2, "错误流", None)):
+            try:
+                if 流 is not None:
+                    流.flush()
+            except Exception:            # noqa: BLE001
+                pass
         _time.sleep(参[0])
         return None
 

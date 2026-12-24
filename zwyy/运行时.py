@@ -48,17 +48,41 @@ def _值转py(值):
 
 
 class _输出桥:
-    """把 `py` 块里 Python 的 print 接到幼雅自己的输出流上（测试要能逐字比对）。"""
+    """把 `py` 块里 Python 的 print 接到幼雅自己的输出流上（测试要能逐字比对）。
+
+    关键：必须「写到就刷出来」。管道 / IDE / 重定向下真实 stdout 是块缓冲，
+    如果这里只 write 不 flush，`py` 块里 print 完再 sleep 就会一条都看不到，
+    最后一次性倒出来 —— 0.12.5 修的就是这个。
+    """
 
     def __init__(self, 流):
         self.流 = 流
 
     def write(self, 文本):
         self.流.write(文本)
+        if "\n" in 文本:
+            try:
+                self.流.flush()
+            except Exception:            # noqa: BLE001 —— 流已关就别拦着程序
+                pass
         return len(文本)
 
     def flush(self):
-        pass
+        try:
+            self.流.flush()
+        except Exception:                # noqa: BLE001
+            pass
+
+    def isatty(self):
+        return getattr(self.流, "isatty", lambda: False)()
+
+    @property
+    def encoding(self):
+        return getattr(self.流, "encoding", "utf-8")
+
+    @property
+    def buffer(self):
+        return getattr(self.流, "buffer", None)
 
 
 
@@ -124,6 +148,19 @@ class 环境:
         return None
 
     def 赋值(self, 名, 值):
+        # 快路：绝大多数赋值都是往本作用域或上一层写，先试这两次字典命中
+        变量 = self.变量
+        if 名 in 变量:
+            if 名 in self.常量集:
+                raise _只读(名)
+            变量[名] = 值
+            return
+        父 = self.父
+        if 父 is not None and 名 in 父.变量:
+            if 名 in 父.常量集:
+                raise _只读(名)
+            父.变量[名] = 值
+            return
         env = self.找环境(名)
         if env is not None:
             if 名 in env.常量集:
@@ -138,6 +175,10 @@ class 环境:
             环境_ = 环境_.父
         # 赋值即声明（局部）
         self.变量[名] = 值
+
+
+import os as _os
+不快译 = bool(_os.environ.get("ZWYY_NO_FAST"))
 
 
 class _未找到哨兵:
@@ -179,6 +220,7 @@ class 解释器:
         self.缓冲栈 = []
         self.提示 = []
         self.调试器 = None
+        self.快译表 = {}          # id(语句列表) -> (语句列表, 闭包们 | None)
 
     # ------------------------------------------------------------ 工具
 
@@ -211,7 +253,14 @@ class 解释器:
         ))
 
     def 输出(self, 文本):
+        # 逐条显示：控制台本来行缓冲，走管道/IDE 捕获时必须自己刷，
+        # 否则「显示 + 时间.延时」会攒到最后一起冒出来。
         self.输出流.write(文本 + "\n")
+        if not getattr(self.输出流, "line_buffering", False):
+            try:
+                self.输出流.flush()
+            except Exception:            # noqa: BLE001
+                pass
 
     def 输出_raw(self, 文本):
         self.输出流.write(文本)
@@ -305,8 +354,36 @@ class 解释器:
             self.延迟栈[-1] = []
 
     def 执行块(self, 语句列表, 环境_):
+        # 快路：同一块语句被反复执行（循环体）时，走编好的闭包，不再逐节点分派
+        if self.调试器 is None and len(语句列表) > 1:
+            快 = self._快块(语句列表)
+            if 快 is not None:
+                for f in 快:
+                    f(环境_)
+                return
         for s in 语句列表:
             self.执行语句(s, 环境_)
+
+    def _快块(self, 语句列表):
+        if 不快译:
+            return None
+        记 = self.快译表.get(id(语句列表))
+        if 记 is not None and 记[0] is 语句列表:
+            return 记[1]
+        from .快译 import 编译块
+        try:
+            出 = 编译块(self, 语句列表)
+        except Exception:
+            出 = None
+        self.快译表[id(语句列表)] = (语句列表, 出)
+        return 出
+
+    def 取值快(self, 名, e, 环境_):
+        """标识符求值的常走路径：先在作用域链上直接找，找不到再走完整逻辑。"""
+        v = 环境_.找(名)
+        if v is not _未找到:
+            return v
+        return self.求值(e, 环境_)
 
     def _跑延迟(self, 列表):
         for 体, 环境_ in reversed(列表):
@@ -388,6 +465,14 @@ class 解释器:
         if 种 == "常量定义":
             值 = self.求值(s.值, 环境_)
             环境_.定义(s.名, 值, 只读=True)
+            return
+
+        if 种 == "预声明":
+            # 文件级承诺，只在语法层起作用；跑到这里什么都不用做
+            return
+
+        if 种 == "特殊声明":
+            # 只是把报错口径切成「教小孩」，运行行为一点不变
             return
 
         if 种 == "如果":
@@ -964,6 +1049,21 @@ class 解释器:
 
         if 种 == "二元":
             op = e.op
+            快算 = ("+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!=", "<>")
+            if op in 快算:
+                左 = self.求值(e.左, 环境_)
+                右 = self.求值(e.右, 环境_)
+                类左 = type(左)
+                if op in ("+", "-", "*") and (类左 is int or 类左 is float) \
+                        and type(右) is 类左:
+                    值 = 左 + 右 if op == "+" else (左 - 右 if op == "-" else 左 * 右)
+                    if 类左 is float:
+                        return 值
+                    if -9223372036854775808 <= 值 <= 9223372036854775807:
+                        return 值
+                    return self._收整(值, e)
+                return self._二元运算(op, 左, 右, e)
+
             if op in ("与", "且"):
                 左 = self.要布尔(self.求值(e.左, 环境_), e.左)
                 if not 左:
@@ -1092,8 +1192,8 @@ class 解释器:
 
     def _收整(self, 值, 节点):
         """整数是 64 位有符号；越界就报错，不悄悄绕回（和 C 后端一致）。"""
-        if isinstance(值, int) and not isinstance(值, bool):
-            if 值 > self._整上限 or 值 < self._整下限:
+        if type(值) is int:
+            if 值 > 9223372036854775807 or 值 < -9223372036854775808:
                 self.运行错("整数溢出：超出 64 位整数的范围", 节点,
                             "构建成原生程序时加 `--允许溢出` 可以按 C 的绕回语义走")
         return 值
@@ -1488,6 +1588,14 @@ class 解释器:
 
     def _取模块(self, 名, 节点):
         if 名 in B.标准库:
+            from .错误 import 教学模式 as _档
+            档 = _档 or ""
+            if 档.startswith(("幼儿", "少年")) and 名 in {"文件", "系统", "网络", "服务", "数据库"}:
+                self.运行错(
+                    f"`{名}` 这几样，教学练习里先不开放",
+                    节点,
+                    "这一档的代码只在自己这台电脑上跑跑看 —— 读写文件、联网、"
+                    "调系统命令都先收着。真要用，写 `特殊声明 青年` 另开一个文件。")
             return B.标准库[名](self)
         已载 = getattr(self, "_模块缓存", None)
         if 已载 is None:

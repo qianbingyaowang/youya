@@ -25,6 +25,23 @@ from tkinter import filedialog, messagebox
 示例目录 = os.path.join(根目录, "示例")
 文档目录 = os.path.join(根目录, "文档")
 配置路径 = os.path.join(根目录, "IDE", "配置.json")
+可执行后缀 = ".exe" if os.name == "nt" else ""
+
+
+def _幼雅命令(*参数):
+    """起子进程跑幼雅：带 `-u` 强制不缓冲，IDE 才能边跑边一条条显示。"""
+    return [sys.executable, "-u", 启动器, *参数]
+
+
+def _打开系统(路径):
+    """用系统默认程序打开文件 / 目录，三平台都走通。"""
+    if os.name == "nt":
+        os.startfile(路径)                          # noqa: S606
+        return
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", 路径])
+        return
+    subprocess.Popen(["xdg-open", 路径])
 
 # ---------------------------------------------------------------- 主题（0.11.0）
 # 每套主题给的是同一组键，`色` 是「当前这套」的活字典：切换时原地清空再灌新值，
@@ -117,7 +134,7 @@ def 取主题(名):
 
 关键字 = frozenset("""
 下一位 不可变 与 且 中 中断 产出 从 以及 任意 作为 使用 假 停止 再若 写入 函数 则 匹配
-协议 取 只读 否则 声明 如果 定义 导入 导出 属于 属性 常 常量 并且 延迟 循环 情形 成员 或
+协议 取 只读 否则 声明 预声明 特殊声明 如果 定义 导入 导出 属于 属性 常 常量 并且 延迟 循环 情形 成员 或
 或者 打印 扩展 抛出 断言 新 是 显示 最后 最终 构建 构造 枚举 每个 测试 父类 真 私有 空
 符合 类 纯 继承 继续 编译期 自身 设 试错 跳出 跳过 输出 返回 遍历 重写 重抛 错误返回
 静态 非 帮助
@@ -405,7 +422,12 @@ class 幼雅IDE(tk.Tk):
         self.菜条 = 条
 
         文件 = tk.Menu(条, tearoff=0)
-        文件.add_command(label="新建", accelerator="Ctrl+N", command=self._新文件)
+        文件.add_command(label="新建（工程文件）", accelerator="Ctrl+N", command=self._新文件)
+        涂鸦 = tk.Menu(文件, tearoff=0)
+        for 档, 岁 in (("幼儿", "8–12 岁"), ("少年", "13–17 岁"), ("青年", "18–22 岁")):
+            涂鸦.add_command(label=f"{档}（{岁}）",
+                            command=lambda 档=档: self._新建涂鸦页(档))
+        文件.add_cascade(label="新建涂鸦页", menu=涂鸦)
         文件.add_command(label="打开…", accelerator="Ctrl+O", command=self._打开)
         文件.add_command(label="重新载入", accelerator="Ctrl+R", command=self._重载)
         文件.add_command(label="保存", accelerator="Ctrl+S", command=self._保存)
@@ -538,6 +560,8 @@ class 幼雅IDE(tk.Tk):
         AI.add_command(label="看 AI 厂商 / 钥匙状态", command=self._看智能厂商)
         AI.add_command(label="打开 AI 配置文件所在目录", command=self._开智能配置目录)
         工具.add_cascade(label="AI（智能库）", menu=AI)
+        工具.add_command(label="闻声转义（涂鸦页 / 助写页）…", accelerator="Ctrl+Alt+T",
+                        command=self._闻声转义)
         工具.add_separator()
         工具.add_command(label="打开配置文件夹", command=self._开配置目录)
         工具.add_command(label="重置窗口大小", command=self._重置窗口)
@@ -1121,6 +1145,10 @@ class 幼雅IDE(tk.Tk):
         self.状态 = tk.Label(条, text="就绪", bg=色["状态栏"], fg="#ffffff", anchor="w",
                             font=("Microsoft YaHei UI", 9), padx=8)
         self.状态.pack(side="left")
+        # 这一页是「涂鸦页」还是「工程文件」：只看第 1 行，随时显示
+        self.模式标 = tk.Label(条, text="工程文件", bg=色["状态栏"], fg="#ffffff",
+                            font=("Microsoft YaHei UI", 9), padx=10)
+        self.模式标.pack(side="left")
         self.字数标签 = tk.Label(条, text="", bg=色["状态栏"], fg="#ffffff",
                              font=("Microsoft YaHei UI", 9), padx=10)
         self.字数标签.pack(side="right")
@@ -1597,6 +1625,7 @@ class 幼雅IDE(tk.Tk):
 
     def _高亮(self):
         self._高亮待办 = None
+        self._更模式()
         w = self.编辑
         源码 = w.get("1.0", "end-1c")
         for 名 in ("注释", "文本", "数字", "关键字", "类型", "内置", "桥",
@@ -2119,7 +2148,28 @@ class 幼雅IDE(tk.Tk):
     def _更标题(self):
         名 = os.path.basename(self.路径) if self.路径 else "未命名.zwyy"
         星 = " •" if self.脏 else ""
-        self.title(f"{名}{星} — 幼雅 IDE {self.版本}")
+        页, 档 = self._页面类型()
+        型 = f"涂鸦页 · {档}" if 页 == "涂鸦页" else "工程文件"
+        self.title(f"{名}{星} — {型} — 幼雅 IDE {self.版本}")
+        self._更模式()
+
+    def _页面类型(self):
+        """只看第 1 行：有 `特殊声明` 就是涂鸦页，没有就是工程文件。"""
+        try:
+            from zwyy.助写 import 页面类型
+            return 页面类型(self.编辑.get("1.0", "1.end"))
+        except Exception:                      # noqa: BLE001
+            return "工程文件", ""
+
+    def _更模式(self):
+        标 = getattr(self, "模式标", None)
+        if 标 is None:
+            return
+        页, 档 = self._页面类型()
+        if 页 == "涂鸦页":
+            标.config(text=f"涂鸦页 · {档}", fg=色["成功"])
+        else:
+            标.config(text="工程文件", fg="#ffffff")
 
     def _新文件(self, 询问=True):
         if 询问 and not self._可丢弃():
@@ -2134,6 +2184,23 @@ class 幼雅IDE(tk.Tk):
         self._更标题()
         self._高亮()
         self._状态("新建文件")
+        self.编辑.focus_set()
+
+    def _新建涂鸦页(self, 档="幼儿"):
+        """孩子用的一页：第 1 行就是声明，写完就能一句一句被翻译。"""
+        if not self._可丢弃():
+            return
+        self.编辑.delete("1.0", "end")
+        self.编辑.insert("1.0", f"特殊声明 {档}\n\n我要在屏幕显示你好\n")
+        self.编辑.edit_reset()
+        self.路径 = None
+        self.脏 = False
+        self.错误行集合 = set()
+        self.书签 = set()
+        self._更标题()
+        self._高亮()
+        self._更模式()
+        self._状态(f"新建涂鸦页（{档}）：想干什么就照说话写，我一行一行给你翻")
         self.编辑.focus_set()
 
     def _可丢弃(self):
@@ -2203,7 +2270,7 @@ class 幼雅IDE(tk.Tk):
     def _打开所在目录(self):
         目录 = os.path.dirname(self.路径) if self.路径 else 根目录
         try:
-            os.startfile(目录)                          # noqa: S606
+            _打开系统(目录)
         except Exception as e:                          # noqa: BLE001
             messagebox.showinfo("这里", f"{目录}\n（{e}）", parent=self)
 
@@ -2285,8 +2352,123 @@ class 幼雅IDE(tk.Tk):
             messagebox.showerror("写临时文件失败", str(e), parent=self)
             return
         self._开跑条()
-        self._执行([sys.executable, 启动器, "运行", 临时],
+        self._执行(_幼雅命令("运行", 临时),
                   命令名=f"帮助 {名}" if 名 else "帮助（总览）", 清理=[临时])
+
+    # ------------------------------------------------ 闻声转义（0.12.10）
+    def _闻声转义(self):
+        """双页面：左边是孩子说的话（涂鸦），右边是我们替他写正的代码（助写）。
+
+        右页能一键换成编辑器里的代码、能存成「作品」文件 —— 那是他的成就。
+        """
+        sys.path.insert(0, 根目录)
+        try:
+            from zwyy.助写 import 转义, 页面类型
+        except Exception as e:                       # noqa: BLE001
+            messagebox.showerror("闻声转义", f"助写模块没加载上：{e}")
+            return
+        页, 档 = 页面类型(self.编辑.get("1.0", "1.end"))
+        if 页 != "涂鸦页":
+            要 = messagebox.askyesno(
+                "这一页不是涂鸦页",
+                "第 1 行没有 `特殊声明`，所以这一页是工程文件，我不改它。\n\n"
+                "要把它变成涂鸦页吗？我会在第 1 行加上 `特殊声明 幼儿`，"
+                "然后你想怎么写都行。",
+                parent=self)
+            if not 要:
+                return
+            self.编辑.insert("1.0", "特殊声明 幼儿\n\n")
+            档 = "幼儿"
+            self._更标题()
+        窗 = tk.Toplevel(self)
+        窗.title("闻声转义 · 涂鸦页 / 助写页")
+        窗.geometry("1040x600")
+        窗.transient(self)
+        提示条 = tk.Label(窗, anchor="w", justify="left",
+                         text="左边照你怎么说话写，右边是能跑的幼雅。第 1 行要写 "
+                              "`特殊声明 幼儿`（或 少年 / 青年）。")
+        提示条.pack(fill="x", padx=8, pady=(6, 2))
+        格 = tk.Frame(窗)
+        格.pack(fill="both", expand=True, padx=8)
+        格.columnconfigure(0, weight=1, uniform="s")
+        格.columnconfigure(1, weight=1, uniform="s")
+        格.rowconfigure(1, weight=1)
+        tk.Label(格, text="涂鸦页（你写的）", anchor="w").grid(row=0, column=0, sticky="ew")
+        tk.Label(格, text="助写页（能跑的代码）", anchor="w").grid(row=0, column=1, sticky="ew")
+        左 = tk.Text(格, wrap="word", undo=True, font=("Consolas", max(9, int(getattr(self, "字号", 12))), "normal"))
+        右 = tk.Text(格, wrap="none", font=("Consolas", max(9, int(getattr(self, "字号", 12))), "normal"),
+                     bg=色["面板"], fg=色["面板行"])
+        左.grid(row=1, column=0, sticky="nsew", padx=(0, 4))
+        右.grid(row=1, column=1, sticky="nsew", padx=(4, 0))
+
+        def 停手了(event=None):
+            """边写边看：停手 350 毫秒就重算变的那几行。"""
+            左.edit_modified(False)
+            待 = getattr(窗, "_待算", None)
+            if 待:
+                窗.after_cancel(待)
+            窗._待算 = 窗.after(350, 转一下)
+
+        左.bind("<<Modified>>", 停手了)
+        原文 = self.文本.get("1.0", "end-1c")
+        左.insert("1.0", 原文 if 原文.strip() else "特殊声明 幼儿\n\n我要在屏幕显示你好\n")
+        状态 = tk.Label(窗, text="", anchor="w")
+        状态.pack(fill="x", padx=8, pady=(2, 0))
+
+        from zwyy.增量 import 增量助写
+        引擎 = 增量助写()
+
+        def 转一下():
+            """只算变的那几行：孩子写一行，我们读一行。"""
+            try:
+                结果 = 引擎.喂(左.get("1.0", "end-1c"))
+            except Exception as e:                   # noqa: BLE001
+                状态.config(text=f"没转成：{type(e).__name__}: {e}")
+                return
+            新码 = 引擎.代码
+            if 右.get("1.0", "end-1c") != 新码:
+                右.delete("1.0", "end")
+                右.insert("1.0", 新码)
+            验 = 引擎.能跑吗()
+            状态.config(text=f"重算 {结果['改了几行']} 行"
+                              f"（{结果['耗时'] * 1000:.0f} ms）· "
+                              + ("现在能跑" if 验["通过"] else "还差一点")
+                              + (f"　要我兜底补：{('；'.join(验['补过']))}" if 验["补过"] else ""))
+
+        def 放进编辑器():
+            结果代码 = 右.get("1.0", "end-1c")
+            self.文本.delete("1.0", "end")
+            self.文本.insert("1.0", 结果代码)
+            状态.config(text="已经换成助写后的代码 —— F5 就能跑。")
+            窗.destroy()
+
+        def 存作品():
+            try:
+                路径 = filedialog.asksaveasfilename(
+                    parent=窗, defaultextension=".zwyy",
+                    filetypes=[("幼雅程序", "*.zwyy"), ("所有文件", "*.*")],
+                    initialfile="我的作品.zwyy")
+                if not 路径:
+                    return
+                代码 = 右.get("1.0", "end-1c")
+                尾 = "\n\n# ── 我原来写的样子 ──\n" + "".join(
+                    "# " + 行 + "\n" for 行 in 左.get("1.0", "end-1c").splitlines())
+                with open(路径, "w", encoding="utf-8", newline="\n") as f:
+                    # `特殊声明` 得占第 1 行，所以代码在前，说明和涂鸦垫在后面
+                    f.write(代码.strip() + "\n" + 尾
+                            + "\n# —— 我的作品，幼雅助写替我写正的，直接能跑。\n")
+                状态.config(text=f"作品存好了：{路径}")
+            except Exception as e:                   # noqa: BLE001
+                状态.config(text=f"没存成：{type(e).__name__}: {e}")
+
+        条 = tk.Frame(窗)
+        条.pack(fill="x", padx=8, pady=6)
+        tk.Button(条, text="转一下（闻声转义）", command=转一下).pack(side="left")
+        tk.Button(条, text="放进编辑器继续改", command=放进编辑器).pack(side="left", padx=6)
+        tk.Button(条, text="存成我的作品…", command=存作品).pack(side="left")
+        tk.Button(条, text="关闭", command=窗.destroy).pack(side="right")
+        转一下()
+
 
     def _运行(self):
         if self.当前进程 is not None:
@@ -2298,7 +2480,7 @@ class 幼雅IDE(tk.Tk):
             messagebox.showerror("写临时文件失败", str(e), parent=self)
             return
         self._开跑条()
-        self._执行([sys.executable, 启动器, "运行", 临时],
+        self._执行(_幼雅命令("运行", 临时),
                   命令名="运行（解释器）", 清理=[临时])
 
     def _构建(self):
@@ -2310,12 +2492,13 @@ class 幼雅IDE(tk.Tk):
         except OSError as e:
             messagebox.showerror("写临时文件失败", str(e), parent=self)
             return
-        可执行 = os.path.join(tempfile.gettempdir(), f"幼雅构建_{os.getpid()}.exe")
+        可执行 = os.path.join(tempfile.gettempdir(),
+                              f"幼雅构建_{os.getpid()}{可执行后缀}")
         基 = 临时[:-5]
         self._开跑条()
-        self._执行([sys.executable, 启动器, "构建", 临时, "--输出", 可执行, "--运行"],
+        self._执行(_幼雅命令("构建", 临时, "--输出", 可执行, "--运行"),
                   命令名="构建原生程序（gcc -O2）",
-                  清理=[临时, 基 + ".c", 基 + ".exe", 可执行])
+                  清理=[临时, 基 + ".c", 基 + 可执行后缀, 可执行])
 
     def _开跑条(self):
         self.分割.paneconfigure(self.分割.panes()[1], minsize=90, height=200)
@@ -2784,15 +2967,15 @@ class 幼雅IDE(tk.Tk):
         except OSError:
             pass
         try:
-            os.startfile(目录)                  # Windows
-        except AttributeError:
-            subprocess.Popen(["xdg-open", 目录])
+            _打开系统(目录)
+        except Exception as e:
+            messagebox.showinfo("AI 配置目录", f"{目录}\n（{e}）", parent=self)
 
     def _开配置目录(self):
         目录 = os.path.dirname(配置路径)
         try:
             os.makedirs(目录, exist_ok=True)
-            os.startfile(目录)                          # noqa: S606
+            _打开系统(目录)
         except Exception as e:                          # noqa: BLE001
             messagebox.showinfo("配置目录", f"{目录}\n（{e}）", parent=self)
 
@@ -2812,7 +2995,7 @@ class 幼雅IDE(tk.Tk):
             messagebox.showinfo("找不到", f"{路径}", parent=self)
             return
         try:
-            os.startfile(路径)                          # noqa: S606
+            _打开系统(路径)
         except Exception as e:                          # noqa: BLE001
             messagebox.showinfo("文档在这里", f"{路径}\n（{e}）", parent=self)
 
@@ -2885,6 +3068,9 @@ def main():
     界 = 幼雅IDE()
     if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
         界._打开(sys.argv[1])
+    else:
+        # 一开就是涂鸦页：孩子不用先学会「新建」，看见的就是能照说话写的那一页
+        界._新建涂鸦页("幼儿")
     界.mainloop()
     return 0
 

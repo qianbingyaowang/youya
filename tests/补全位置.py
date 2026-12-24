@@ -7,11 +7,48 @@ from types import SimpleNamespace
 
 根 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(根, "IDE"))
-spec = importlib.util.spec_from_file_location("ide", os.path.join(根, "IDE", "幼雅IDE.pyw"))
-m = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(m)
 
-app = m.幼雅IDE()
+
+def _图形能用():
+    """先用子进程探一下本机能不能开 Tk 窗口：
+    没有显示、或显示服务器对 xcb 客户端不友好（Xvfb 常见）时，真开窗会把进程直接 abort，
+    这种崩在进程外，捕获不到，所以只能先探（必须在 import IDE 之前，模块一导入就会建 Tk）。"""
+    import subprocess
+    # 只建窗口不算数：有的显示服务器建窗口不崩，一画东西（update）就 abort，
+    # 所以这里连一个 Label 带一次 update 一起试。
+    代码 = ("import tkinter as tk\n"
+            "r = tk.Tk()\n"
+            "tk.Label(r, text='ok').pack()\n"
+            "r.update()\n"
+            "r.destroy()\n")
+    try:
+        试 = subprocess.run([sys.executable, "-c", 代码], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return 试.returncode == 0
+
+
+if not _图形能用():
+    print("跳过：本机开不了图形窗口（无显示或显示服务器不支持），补全位置测试需要桌面环境")
+    raise SystemExit(0)
+
+# `.pyw` 不在 Linux/macOS 的 SOURCE_SUFFIXES 里，spec_from_file_location 会返回 loader 为 None，
+# 所以直接指定 SourceFileLoader，三平台都能按源码加载。
+from importlib.machinery import SourceFileLoader
+
+_加载器 = SourceFileLoader("ide", os.path.join(根, "IDE", "幼雅IDE.pyw"))
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader("ide", _加载器))
+_加载器.exec_module(m)
+
+try:
+    app = m.幼雅IDE()
+except Exception as 错因:
+    # 无图形显示（Linux 服务器 / 无 X 的容器）时跳过，不算失败
+    文本 = str(错因)
+    if "display" in 文本.lower() or "no display" in 文本.lower() or "couldn't connect" in 文本.lower():
+        print("跳过：本机没有图形显示（%s），补全位置测试需要桌面环境" % 文本.splitlines()[0])
+        raise SystemExit(0)
+    raise
 app.geometry("1100x700")
 app.update()
 app.设置["补全"] = True

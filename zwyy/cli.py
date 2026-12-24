@@ -26,10 +26,14 @@ from .错误 import 幼雅错误, 设置语言头
   zwyy 调试   <文件{后缀}>     带断点单步跑（n 步过 / s 步进 / c 继续 / b 行 / p 表达式）
   zwyy 打包   <文件{后缀}> --名称 记账本 --版本 1.0.0 --图标 图标.ico
   zwyy 包     新建|安装|列表|删除   项目的 依赖/ 目录管理
+  zwyy 助写   <文件{后缀}>     涂鸦页 → 助写页（孩子的白话转成能跑的代码，--助写 强制）
+  zwyy 例程   <需求{后缀}>     一整件小作品：猜数字 / 判奇偶 / 算钱 / 抽选 …
+  zwyy 增量   <文件{后缀}> --看  边写边看：只算孩子刚改的那几行
   zwyy 交互                      进入交互式环境（REPL）
   zwyy 版本                      显示版本
 
 简写：run / check / build / fmt / repl / version / debug / pack / pkg
+      listen（助写） / recipe（例程） / watch（增量）
 """
 
 
@@ -41,6 +45,24 @@ def _读文件(路径):
 def _类型错误们(路径, 源码, 树):
     from .类型检查 import 检查
     return 检查(树, 路径, 源码)
+
+
+def _教学一次一个(档, 总数):
+    """教学档的「一次只讲一个错」：按档位给引导句和后面那句交代。"""
+    引导 = {
+        "幼儿": "先讲一个就好 —— 这里有一处需要调一下：",
+        "少年": "先看这一处（一次只讲一个）：",
+        "青年": "先处理这一处：",
+    }.get(档, "先处理这一处：")
+    剩下 = 总数 - 1
+    if 剩下 <= 0:
+        return 引导, ""
+    后话 = {
+        "幼儿": f"另外还有 {剩下} 处小问题。等这一处改好、再运行一次，我再跟你讲下一个。",
+        "少年": f"另外还有 {剩下} 处，先把这一处改掉，我再往下说。",
+        "青年": f"另外还有 {剩下} 处；这一处过了我再指出下一处。",
+    }.get(档, f"另外还有 {剩下} 处。")
+    return 引导, 后话
 
 
 def _打印类型错误(错误列表, 上限=30):
@@ -78,9 +100,134 @@ def _报错(e, 静默=False):
         sys.stderr.write(f"幼雅 内部错误 · {type(e).__name__}: {e}\n")
 
 
+def _教学反馈(树):
+    """教学档跑完之后，把「你刚才那么写，正经写法是这样」说一遍。"""
+    from .错误 import 教学模式 as _档
+    if not _档:
+        return
+    记录 = getattr(树, "宽容记录", None)
+    if not 记录:
+        return
+    from .宽容 import 教学反馈
+    文 = 教学反馈(记录, _档)
+    if 文:
+        sys.stderr.write("\n" + 文 + "\n")
+
+
 def _打印提示(提示列表):
     for p in 提示列表:
         sys.stderr.write(f"提示：{p}\n")
+
+
+def 命令增量(路径, 参数=None):
+    """边写边看：孩子写到哪一行，我们就读到哪一行，只算变的那几行。"""
+    import time as _t
+    from .增量 import 增量助写, 逐行报告
+    设置语言头(f"幼雅 {版本}")
+    引擎 = 增量助写()
+    看 = "--看" in sys.argv or "--watch" in sys.argv
+
+    def 一拍(全文, 说出来=True):
+        结果 = 引擎.喂(全文)
+        验 = 引擎.能跑吗()
+        if 说出来:
+            sys.stderr.write(
+                f"这一拍：重算 {结果['改了几行']} 行"
+                f"（{'整份重来，像是粘贴' if 结果['全量'] else '只动变的那几行'}），"
+                f"用时 {结果['耗时'] * 1000:.1f} ms"
+                f" · 现在{'能跑' if 验['通过'] else '还不能跑'}\n")
+            if 验["补过"]:
+                sys.stderr.write("（要我兜底补：" + "；".join(验["补过"]) + "）\n")
+        return 结果
+
+    if not 看:
+        全文 = _读文件(路径)
+        一拍(全文)
+        sys.stderr.write("\n" + 逐行报告(引擎) + "\n")
+        return 0
+
+    sys.stderr.write(f"盯着 {路径} 看，你写一行我读一行（Ctrl+C 停）\n\n")
+    try:
+        上次 = None
+        while True:
+            try:
+                全文 = _读文件(路径)
+            except OSError:
+                全文 = ""
+            if 全文 != 上次:
+                上次 = 全文
+                结果 = 一拍(全文)
+                if 结果["改了几行"]:
+                    for i in (引擎.上次重算 if not 结果["全量"]
+                              else range(len(引擎.原文行))):
+                        if i + 1 in 引擎.对照:
+                            sys.stderr.write(
+                                f"  第 {i + 1} 行：{引擎.原文行[i].strip()}"
+                                f"  →  {引擎.译行[i].strip()}\n")
+            _t.sleep(0.25)
+    except KeyboardInterrupt:
+        sys.stderr.write("\n停了。现在这份代码：\n\n")
+        sys.stdout.write(引擎.代码)
+        return 0
+
+
+def 命令例程(路径, 参数=None):
+    """整份需求 → 整份能跑的程序（猜数字、判奇偶、算钱、抽选…）。"""
+    from .例程 import 生成
+    from .助写 import 导出作品
+    设置语言头(f"幼雅 {版本}")
+    需求 = _读文件(路径)
+    名, 码, 说法 = 生成(需求)
+    if not 码:
+        sys.stderr.write(说法 + "\n")
+        return 1
+    sys.stderr.write(f"认出来了：{名}\n\n")
+    sys.stdout.write(码)
+    if "--不存" not in sys.argv:
+        try:
+            作品 = 导出作品(路径, {"代码": 码})
+            sys.stderr.write(f"\n存好了：{作品}\n")
+        except Exception as e:           # noqa: BLE001
+            sys.stderr.write(f"没存成：{type(e).__name__}: {e}\n")
+    return 0
+
+
+def 命令助写(路径):
+    """把涂鸦页转成助写页：两页都摆出来，顺手存一份作品。"""
+    from .助写 import 转义, 两页, 导出作品, 页面类型
+    设置语言头(f"幼雅 {版本}")
+    源码 = _读文件(路径)
+    页, 档 = 页面类型(源码)
+    if 页 != "涂鸦页":
+        sys.stderr.write(
+            "这一页不是涂鸦页，所以我不动它。\n\n"
+            "涂鸦页 = 第 1 行写 `特殊声明 幼儿`（或 少年 / 青年）。\n"
+            "写了这一行，孩子怎么顺口怎么写，我负责翻译；\n"
+            "没写，它就是一个正经工程文件，语法该严就严。\n")
+        return 2
+    结果 = 转义(源码, 档)
+    sys.stderr.write(两页(结果) + "\n")
+    if 结果.get("备注"):
+        sys.stderr.write("说明：" + 结果["备注"] + "\n")
+    try:
+        作品 = 导出作品(路径, 结果)
+        sys.stderr.write(f"作品已存：{作品}\n")
+    except Exception as e:               # noqa: BLE001
+        sys.stderr.write(f"作品没存成：{type(e).__name__}: {e}\n")
+    return 0
+
+
+def _是涂鸦(源码):
+    """第 1 行是教学档的 `特殊声明`，而且没说 `--不助写`：这份就按涂鸦走。"""
+    if "--不助写" in sys.argv or "--no-listen" in sys.argv:
+        return False
+    行们 = 源码.splitlines()
+    if not 行们:
+        return False
+    头 = 行们[0].lstrip("\ufeff").strip()
+    if not 头.startswith("特殊声明"):
+        return False
+    return any(头[4:].strip().startswith(x) for x in ("幼儿", "少年", "青年"))
 
 
 def 命令运行(路径, 参数=None):
@@ -89,6 +236,18 @@ def 命令运行(路径, 参数=None):
     设置语言头(f"幼雅 {版本}")
     源码 = _读文件(路径)
     参数 = [a for a in (参数 or []) if not a.startswith("--")]
+    助写结果 = None
+    if "--助写" in sys.argv or "--listen" in sys.argv or _是涂鸦(源码):
+        from .助写 import 转义, 两页, 页面类型
+        _, 档 = 页面类型(源码)
+        结果 = 转义(源码, 档 or "幼儿")
+        改过了 = 结果["代码"].strip() != 源码.strip()
+        if 改过了 or "--助写" in sys.argv or "--listen" in sys.argv:
+            助写结果 = 结果
+            sys.stderr.write(两页(助写结果) + "\n")
+            if 助写结果.get("备注"):
+                sys.stderr.write("说明：" + 助写结果["备注"] + "\n")
+            源码 = 助写结果["代码"]
     不检查 = "--不检查" in sys.argv or "--no-check" in sys.argv
 
     from .语法 import 解析
@@ -97,19 +256,65 @@ def 命令运行(路径, 参数=None):
         树, 提示 = 解析(源码, 路径)
         合并(树, 路径)          # `导入 自己写的模块` 在这里摊平
     except 幼雅错误 as e:
-        _报错(e)
-        return 1
+        # 闻声转义：教学档（`特殊声明 幼儿/少年/青年`）里孩子写的是大白话，
+        # 语法看不明白不算他的错 —— 助写层接手，把话转成代码，再跑一遍。
+        from .错误 import 教学模式 as _教小孩
+        if (not 助写结果) and _教小孩:
+            from .助写 import 转义, 两页
+            助写结果 = 转义(源码)
+            try:
+                树, 提示 = 解析(助写结果["代码"], 路径)
+                合并(树, 路径)
+                源码 = 助写结果["代码"]
+                sys.stderr.write(两页(助写结果) + "\n")
+                if 助写结果.get("备注"):
+                    sys.stderr.write("说明：" + 助写结果["备注"] + "\n")
+            except 幼雅错误:
+                _报错(e)
+                return 1
+        else:
+            _报错(e)
+            return 1
 
     if not 不检查:
         错误 = _类型错误们(路径, 源码, 树)
         if 错误:
-            sys.stderr.write(
-                f"幼雅 类型错误 · {路径}（{len(错误)} 个问题，没有执行）\n\n")
-            _打印类型错误(错误)
-            sys.stderr.write(
-                "\n真的想跳过检查直接跑，加 `--不检查`。\n"
-                "但静态类型是幼雅的立足点，建议先把类型改对。\n")
-            return 1
+            from .错误 import 教学模式 as _教小孩
+            if _教小孩 and "--不兜底" not in sys.argv:
+                # 兜底：转义都完了还过不了检查，就替他把缺的那口气补上
+                from .助写 import 兜底
+                新码, 补过 = 兜底(源码, _教小孩)
+                if 新码 and 补过 and 新码 != 源码:
+                    源码 = 新码
+                    try:
+                        树, 提示 = 解析(源码, 路径)
+                        合并(树, 路径)
+                        错误 = _类型错误们(路径, 源码, 树)
+                    except 幼雅错误:
+                        pass
+                    sys.stderr.write(
+                        "这段我先替你补上了：\n"
+                        + "".join("    " + x + "\n" for x in 补过)
+                        + "（先让它跑起来，回头你自己把这句改成想要的样子。）\n\n")
+            if 错误 and _教小孩:
+                # 教学档（幼儿 / 少年 / 青年）：一次只讲一个错，改完再看下一个
+                引导, 后话 = _教学一次一个(_教小孩, len(错误))
+                sys.stderr.write(引导 + "\n\n")
+                sys.stderr.write(错误[0].渲染() + "\n")
+                if 后话:
+                    sys.stderr.write("\n" + 后话 + "\n")
+                return 1
+            if not 错误:
+                # 兜底补完就通了：这条路上没剩下要说的，继续往下跑
+                pass
+            else:
+                sys.stderr.write(
+                    f"幼雅 类型错误 · {路径}（{len(错误)} 个问题，没有执行）\n\n")
+                _打印类型错误(错误)
+                sys.stderr.write(
+                    "\n真的想跳过检查直接跑，加 `--不检查`。\n"
+                    "但静态类型是幼雅的立足点，建议先把类型改对。\n")
+                return 1
 
     if any(n.种类 == "c块" for n in 树.语句):
         sys.stderr.write(
@@ -120,9 +325,35 @@ def 命令运行(路径, 参数=None):
     try:
         I = 跑树(树, 路径, 程序参数=list(参数 or []), 源码=源码, 提示=提示)
         _打印提示(I.提示)
+        _教学反馈(树)
+        if 助写结果 is not None:
+            from .助写 import 导出作品
+            try:
+                作品 = 导出作品(路径, 助写结果)
+                sys.stderr.write(f"\n这份作品存好了：{作品}\n")
+            except Exception as e:       # noqa: BLE001
+                sys.stderr.write(f"作品没存成：{type(e).__name__}: {e}\n")
         return 0
     except 用户抛出 as e:
         对 = e.对象
+        from .错误 import 教学模式 as _教小孩
+        if _教小孩 == "幼儿":
+            sys.stderr.write(
+                "别急，程序跑到这儿自己停了下来：\n"
+                f"  位置：{对.位置 or 路径}\n"
+                f"  它说的是：{对.描述}\n"
+                f"  （这条是你自己在代码里 `抛出` 出来的，叫「{对.类型名}」）\n"
+                "  看看那个位置的条件是不是没考虑周全，改完再跑一次就行。\n"
+            )
+        elif _教小孩:
+            sys.stderr.write(
+                "程序自己停在了这里（你代码里 `抛出` 的）:\n"
+                f"  位置：{对.位置 or 路径}\n"
+                f"  类型：{对.类型名}\n"
+                f"  描述：{对.描述}\n"
+                "  先看那个位置的条件是不是漏了一种情况。\n"
+            )
+            return 1
         sys.stderr.write(
             f"幼雅 运行错误 · {对.位置 or 路径}\n"
             f"  │ {对.描述}\n"
@@ -305,6 +536,9 @@ def 命令交互():
     "debug": "调试", "调试": "调试",
     "pack": "打包", "打包": "打包", "发行": "打包",
     "pkg": "包", "包": "包", "依赖": "包",
+    "助写": "助写", "写": "助写", "listen": "助写",
+    "例程": "例程", "小作品": "例程", "recipe": "例程",
+    "增量": "增量", "边写边看": "增量", "watch": "增量",
     "运行": "运行", "检查": "检查", "格式化": "格式化",
     "交互": "交互", "版本": "版本", "构建": "构建", "编译": "构建",
     "--version": "版本", "-v": "版本", "--版本": "版本",
@@ -404,7 +638,25 @@ def 命令悬停(路径, 行, 列, 输出json=False):
     return 0
 
 
+def _开行缓冲(流):
+    """让 stdout/stderr 变成行缓冲：管道 / IDE 捕获下也能一条一条出来。
+
+    不这么做的话，程序输出会攒到进程结束才一次性倒给调用方，
+    `显示 + 时间.延时` 看起来就像卡死。
+    """
+    try:
+        if getattr(流, "line_buffering", False):
+            return
+        重配 = getattr(流, "reconfigure", None)
+        if 重配 is not None:
+            重配(line_buffering=True)
+    except Exception:                    # noqa: BLE001 —— 老环境没有 reconfigure
+        pass
+
+
 def 主(参数):
+    _开行缓冲(sys.stdout)
+    _开行缓冲(sys.stderr)
     if not 参数:
         print(帮助)
         return 0
@@ -447,6 +699,12 @@ def 主(参数):
             sys.stderr.write("行和列都要是整数（从 1 开始）\n")
             return 2
         return 命令悬停(路径, 行, 列, 输出json=("--json" in 余[3:]))
+    if 命令 == "助写":
+        return 命令助写(路径)
+    if 命令 == "例程":
+        return 命令例程(路径, 余[1:])
+    if 命令 == "增量":
+        return 命令增量(路径, 余[1:])
     if 命令 == "运行":
         return 命令运行(路径, 余[1:])
     if 命令 == "检查":

@@ -19,12 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-适用范围：本许可覆盖幼雅（zwyy）的**代码**部分 —— `zwyy/`、`幼雅.py`、`幼雅.bat`、
-`IDE/`、`编辑器/`、`tests/`、`tools/`、`基准/`、`示例/`、`库/`。
-
-`文档/` 下的文档与教程（含《幼雅完全教程》）另按 CC BY 4.0 授权，见 `LICENSE-docs`。
-
-署名与出处说明见 `NOTICE`。

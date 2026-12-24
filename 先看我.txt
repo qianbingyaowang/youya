@@ -1,19 +1,32 @@
-幼雅（zwyy）0.12.4 —— 三分钟上手
+幼雅（zwyy）0.12.16 —— 三分钟上手
 ==================================
 
 先看自己下的是哪个包
-    免安装版（youya-0.12.4-portable.zip）：
+    Windows 免安装版（youya-0.12.16-portable.zip）：
         Python 已经装在包里的 python\ 文件夹，什么都不用装。
         解压 → 双击 创建桌面快捷方式.bat（桌面就多出「幼雅IDE」和「幼雅（终端）」）
         → 双击桌面图标就能写代码。跳过下面第 1 步。
-    标准版（youya-0.12.4.zip）：
+    Windows 标准版（youya-0.12.16.zip）：
         需要先做第 1 步装 Python。
+    Linux / macOS（youya-0.12.16.tar.gz）：
+        绝大多数发行版自带 python3，直接  sh 幼雅.sh  （IDE 用 sh 幼雅IDE.sh）。
+        想连桌面图标一起建：sh 创建桌面快捷方式.sh
+        注意：IDE 要图形桌面（X 或 Wayland）。纯命令行服务器上没有桌面，
+        IDE 起不来是正常的，用 sh 幼雅.sh 跑脚本就行（语言、构建、打包都不需要图形）。
 
-第 1 步  装 Python（免安装版跳过）
+第 1 步  装 Python（免安装版、Linux/macOS 跳过）
     打开 https://www.python.org/downloads/ 下 3.9 或更新版本。
     安装界面一定要勾上 "Add python.exe to PATH"，然后一路下一步。
+    Linux / macOS 上如果缺 tkinter（IDE 起不来）：
+        Debian/Ubuntu  sudo apt install python3 python3-tk
+        Fedora         sudo dnf install python3 python3-tkinter
+        macOS          brew install python-tk
 
-第 2 步  双击 幼雅.bat
+先试涂鸦页（0.12.16 新）
+    打开 D:\幼雅\IDE\幼雅IDE.pyw（或桌面「幼雅IDE」），一开就是一张涂鸦页，
+    照着说话写：我要在屏幕显示你好。停手不到一秒，右边就出能跑的代码。
+
+第 2 步  双击 幼雅.bat（Linux/macOS：sh 幼雅.sh）
     出现一个黑窗口，直接敲下面这行回车：
 
         显示 "你好，幼雅"
@@ -24,12 +37,27 @@
     打开 文档/幼雅完全教程.md（用记事本、VSCode 都行），从第 0 章开始。
     书里 214 段代码全部真跑过，抄一段就能用。
 
-常用命令（在文件夹里按住 Shift 右键 → 在此处打开 PowerShell）
+常用命令（Windows 在文件夹里按住 Shift 右键 → 在此处打开 PowerShell）
     python 幼雅.py 运行 示例\你好.zwyy      跑一个文件
     python 幼雅.py 检查 示例\你好.zwyy      只检查语法和类型
-    python 幼雅.py 构建 示例\原生.zwyy --运行   编译成原生程序再跑（需要 gcc / clang / MSVC）
+    python 幼雅.py 构建 示例\原生.zwyy --运行   编译成原生程序再跑（需要 gcc / clang）
     python 幼雅.py 交互                    进入交互模式
     python 幼雅.py 帮助                    看全部子命令
+    Linux/macOS 把 `python 幼雅.py` 换成 `sh 幼雅.sh` 就行。
+
+想证明自己的文件一点都不用 Python 和 C？
+    在文件第一行写    预声明 非 py        （或  预声明 非 全部）
+    之后这个文件里再出现 py 块 / c 块就直接报语法错 —— 是承诺，不是提示。
+    第三方库真够用了以后，这一行就能替你说明「这活儿全是幼雅自己干的」。
+
+按年龄说话（写文件的人自己定这一份给谁看）
+    在文件第一行写    特殊声明 幼儿      （8–12 岁：先说「别急」，句子短）
+                      特殊声明 少年      （13–17 岁：直话加解释）
+                      特殊声明 青年      （18–22 岁：工程口径，术语给准）
+    之后这个文件报错就按这一档说话：先点位置，再讲人话，再给能照抄的改法，
+    而且一次只讲一个错。写法、结果一点不变，只是话变了。
+    想试效果：跑一下 示例/三档报错.zwyy，然后故意改坏一行再跑。
+    文件里写了 `py` 段的话，Python 的报错也会原文照留 + 附一句中文。
 
 卡住了怎么办
     在代码里写   帮助 显示     就能看到这条命令的用法、示例、等价写法。

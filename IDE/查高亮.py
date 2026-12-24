@@ -1,11 +1,9 @@
 # -*- coding: utf-8 -*-
 """无头检查 IDE 高亮：把样例塞进编辑器，逐字符看挂上了哪些 tag"""
 import importlib.util
-import os
 import tkinter as tk
 
-_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "幼雅IDE.pyw")
-spec = importlib.util.spec_from_file_location("yide", _p)
+spec = importlib.util.spec_from_file_location("yide", r"D:\幼雅\IDE\幼雅IDE.pyw")
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 

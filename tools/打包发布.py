@@ -18,14 +18,33 @@ import re
 import shutil
 import zipfile
 
-版本 = "0.12.4"
+版本 = "0.12.8"
 包名 = "幼雅-" + 版本
 
 跳过目录 = {".git", "__pycache__", "输出", "_备份", ".vscode"}
-跳过后缀 = {".c", ".exe", ".pyc", ".zip", ".bin", ".log"}
-保留后缀 = {"编辑器/zwyy-%s.vsix" % "0.9.3"}
+跳过后缀 = {".c", ".exe", ".pyc", ".zip", ".bin", ".log", ".vsix"}
+# 开发时留在根目录的临时散件（_压1.zwyy、a.txt 之类）一个都不许进发布包：
+# 根目录下以 _ 开头的文件、以及下面点名的几个散件直接跳过。
+跳过头字母 = "_"
+跳过文件 = {"a.txt"}
 
 免安装去掉 = {"幼雅.bat"}
+
+
+def 最新vsix(根):
+    """只保留版本号最大的那个 vsix，别把历史 11 个一起塞进包。"""
+    目录 = os.path.join(根, "编辑器")
+    try:
+        名们 = [f for f in os.listdir(目录) if f.startswith("zwyy-") and f.endswith(".vsix")]
+    except OSError:
+        return set()
+
+    def 键(名):
+        return tuple(int(x) if x.isdigit() else 0 for x in 名[5:-5].split("."))
+
+    if not 名们:
+        return set()
+    return {"编辑器/" + max(名们, key=键)}
 
 
 def 版本号(根):
@@ -40,31 +59,50 @@ def 版本号(根):
     return 版本
 
 
-def 该收(rel):
-    if rel in 免安装去掉:
+def 该收(rel, 保留, 免安装=False):
+    if 免安装 and rel in 免安装去掉:
         return False
-    if os.path.splitext(rel)[1].lower() in 跳过后缀 and rel not in 保留后缀:
+    上层 = os.path.dirname(rel)
+    if 上层 == "":
+        if os.path.basename(rel).startswith(跳过头字母) or rel in 跳过文件:
+            return False
+    if os.path.splitext(rel)[1].lower() in 跳过后缀 and rel not in 保留:
         return False
     return True
 
 
-def 源码清单(根):
+def 源码清单(根, 免安装=False):
+    保留 = 最新vsix(根)
     for dp, dn, fn in os.walk(根):
         dn[:] = [d for d in dn if d not in 跳过目录]
         for f in fn:
             full = os.path.join(dp, f)
             rel = os.path.relpath(full, 根).replace("\\", "/")
-            if 该收(rel):
+            if 该收(rel, 保留, 免安装):
                 yield full, rel
 
 
 def 写源码包(根, 输出目录, 名):
-    路径 = os.path.join(输出目录, "youya-%s.zip" % 名)
-    n = 0
-    with zipfile.ZipFile(路径, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for full, rel in 源码清单(根):
-            z.write(full, 包名 + "/" + rel)
-            n += 1
+    if os.name == "nt":
+        路径 = os.path.join(输出目录, "youya-%s.zip" % 名)
+        n = 0
+        with zipfile.ZipFile(路径, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+            for full, rel in 源码清单(根):
+                z.write(full, 包名 + "/" + rel)
+                n += 1
+    else:
+        # POSIX 侧用 tar.gz：zip 存不住可执行位，解压后 幼雅.sh 就跑不起来
+        import tarfile
+        路径 = os.path.join(输出目录, "youya-%s.tar.gz" % 名)
+        n = 0
+        with tarfile.open(路径, "w:gz") as t:
+            for full, rel in 源码清单(根):
+                info = t.gettarinfo(full, arcname=包名 + "/" + rel)
+                if rel.endswith(".sh"):
+                    info.mode = 0o755
+                with open(full, "rb") as f:
+                    t.addfile(info, f)
+                n += 1
     print("源码包：%s  %d 个文件  %.2f MB" % (路径, n, os.path.getsize(路径) / 1048576))
     return 路径
 
@@ -147,6 +185,8 @@ pause
 
 
 def 写bat(目录):
+    if os.name != "nt":
+        return
     for 名, 内容 in (("幼雅.bat", BAT_主), ("幼雅IDE.bat", BAT_IDE), ("创建桌面快捷方式.bat", BAT_快捷)):
         with open(os.path.join(目录, 名), "wb") as f:
             f.write(内容.replace("\n", "\r\n").encode("ascii"))
@@ -188,7 +228,7 @@ def 写免安装包(根, 输出目录, python源):
     if os.path.exists(os.path.dirname(暂存)):
         shutil.rmtree(os.path.dirname(暂存), ignore_errors=True)
     n = 0
-    for full, rel in 源码清单(根):
+    for full, rel in 源码清单(根, 免安装=True):
         dst = os.path.join(暂存, *rel.split("/"))
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(full, dst)
@@ -220,6 +260,13 @@ def 主():
     if 参数.目标 in ("源码包", "两个"):
         写源码包(根, 输出目录, 版本号(根))
     if 参数.目标 in ("免安装包", "两个"):
+        if os.name != "nt":
+            raise SystemExit(
+                "免安装包（内置解释器）目前只有 Windows 版：\n"
+                "  · 便携 Python 必须从完整安装裁剪，且要和目标系统 ABI 一致，\n"
+                "    Linux / macOS 上把整个 prefix 拷走并不通用。\n"
+                "  · 这两个平台请直接发源码包：Linux / macOS 基本都自带 python3，\n"
+                "    解压后 `sh 幼雅.sh` 就能用；要单文件就用 `幼雅 构建` 出原生程序。")
         源 = 参数.python
         if not os.path.exists(os.path.join(源, "python.exe")):
             raise SystemExit("找不到解释器：%s（用 --python 指定 Python 安装目录）" % 源)

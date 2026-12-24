@@ -1,21 +1,31 @@
 # -*- coding: utf-8 -*-
-"""在桌面创建幼雅的两个快捷方式（免安装包用）。
+"""在桌面创建幼雅的两个快捷方式。
 
 用法：
     python tools/make_shortcut.py            # 建到当前用户桌面
     python tools/make_shortcut.py <目录>      # 建到指定目录（自测用）
 
-优先用包内自带的 python\\pythonw.exe，没有就退回当前解释器。
+三个平台都认：
+    Windows  —— .lnk（WScript.Shell）
+    Linux    —— .desktop（同时装进 ~/.local/share/applications）
+    macOS    —— ~/Desktop 下的 .command 脚本
+优先用包内自带的 python（python\\python.exe / python/bin/python3），没有就退回当前解释器。
 """
 
 import glob
 import os
+import stat
 import subprocess
 import sys
 
 
 def 找解释器(根):
-    候选 = [os.path.join(根, "python", "pythonw.exe"), os.path.join(根, "python", "python.exe")]
+    if os.name == "nt":
+        候选 = [os.path.join(根, "python", "pythonw.exe"),
+                os.path.join(根, "python", "python.exe")]
+    else:
+        候选 = [os.path.join(根, "python", "bin", "python3"),
+                os.path.join(根, "python", "bin", "python")]
     for p in 候选:
         if os.path.exists(p):
             return p
@@ -23,16 +33,38 @@ def 找解释器(根):
 
 
 def 找IDE(根):
-    名单 = glob.glob(os.path.join(根, "IDE", "*.pyw"))
+    名单 = sorted(glob.glob(os.path.join(根, "IDE", "*.pyw")))
     return 名单[0] if 名单 else None
 
 
 def 找图标(根):
-    名单 = glob.glob(os.path.join(根, "IDE", "*.ico"))
+    名单 = sorted(glob.glob(os.path.join(根, "IDE", "*.ico")))
     return 名单[0] if 名单 else ""
 
 
-def 建(桌面, 名字, 目标, 参数, 工作目录, 图标):
+def 找桌面():
+    if len(sys.argv) > 1:
+        return sys.argv[1]
+    家 = os.path.expanduser("~")
+    if os.name == "nt" or sys.platform == "darwin":
+        return os.path.join(家, "Desktop")
+    try:
+        r = subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True,
+                           text=True, timeout=5)
+        目录 = (r.stdout or "").strip()
+        if 目录 and os.path.isdir(目录):
+            return 目录
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for 名 in ("Desktop", "桌面"):
+        if os.path.isdir(os.path.join(家, 名)):
+            return os.path.join(家, 名)
+    return os.path.join(家, "Desktop")
+
+
+# ---------------------------------------------------------------- Windows
+
+def 建lnk(桌面, 名字, 目标, 参数, 工作目录, 图标):
     ps = (
         "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}');"
         "$s.TargetPath='{t}';"
@@ -48,13 +80,94 @@ def 建(桌面, 名字, 目标, 参数, 工作目录, 图标):
         w=工作目录.replace("'", "''"),
         i=(图标 or 目标).replace("'", "''"),
     )
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True, capture_output=True)
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                   check=True, capture_output=True)
     print("  已建：" + os.path.join(桌面, 名字 + ".lnk"))
 
 
+# ---------------------------------------------------------------- Linux / macOS
+
+def _引号(路径):
+    """Desktop Entry / shell 里都能用：带空格就给双引号。"""
+    if " " in 路径 or "\t" in 路径:
+        return '"' + 路径.replace('"', '\\"') + '"'
+    return 路径
+
+
+def 写desktop(目标文件, 名字, 命令, 工作目录, 图标, 终端=False):
+    行 = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Version=1.0",
+        "Name=" + 名字,
+        "Comment=幼雅（zwyy）中文编程语言",
+        "Exec=" + 命令,
+        "Path=" + 工作目录,
+        "Terminal=" + ("true" if 终端 else "false"),
+        "Categories=Development;Education;",
+        "StartupNotify=false",
+    ]
+    if 图标 and 图标.lower().endswith((".png", ".svg", ".xpm")):
+        行.append("Icon=" + 图标)
+    with open(目标文件, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(行) + "\n")
+    os.chmod(目标文件, os.stat(目标文件).st_mode | stat.S_IXUSR)
+    # GNOME 桌面要打上「可信」标记才肯双击运行（失败不影响）
+    try:
+        subprocess.run(["gio", "set", 目标文件, "metadata::trusted", "true"],
+                       capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def 写command(目标文件, 解释器, 脚本):
+    脚本行 = "#!/bin/sh\nexec %s %s\n" % (_引号(解释器), _引号(脚本))
+    with open(目标文件, "w", encoding="utf-8", newline="\n") as f:
+        f.write(脚本行)
+    os.chmod(目标文件, 0o755)
+
+
+def 建posix(桌面, 根, 解释器, IDE, 图标):
+    if sys.platform == "darwin":
+        if IDE:
+            文件 = os.path.join(桌面, "幼雅IDE.command")
+            写command(文件, 解释器, IDE)
+            print("  已建：" + 文件)
+        sh = os.path.join(根, "幼雅.sh")
+        if os.path.exists(sh):
+            文件 = os.path.join(桌面, "幼雅（终端）.command")
+            写command(文件, "/bin/sh", sh)
+            print("  已建：" + 文件)
+        return
+
+    应用目录 = os.path.join(os.path.expanduser("~"), ".local", "share", "applications")
+    os.makedirs(应用目录, exist_ok=True)
+    sh = os.path.join(根, "幼雅.sh")
+
+    if IDE:
+        命令 = "%s %s" % (_引号(解释器), _引号(IDE))
+        for 目录 in (桌面, 应用目录):
+            if not os.path.isdir(目录):
+                continue
+            文件 = os.path.join(目录, "幼雅IDE.desktop")
+            写desktop(文件, "幼雅IDE", 命令, os.path.dirname(IDE), 图标)
+            print("  已建：" + 文件)
+
+    if os.path.exists(sh):
+        命令 = "%s %s" % (_引号("/bin/sh"), _引号(sh))
+        for 目录 in (桌面, 应用目录):
+            if not os.path.isdir(目录):
+                continue
+            文件 = os.path.join(目录, "幼雅（终端）.desktop")
+            写desktop(文件, "幼雅（终端）", 命令, 根, 图标, 终端=True)
+            print("  已建：" + 文件)
+
+
+# ---------------------------------------------------------------- 主流程
+
 def 主():
     根 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    桌面 = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.expanduser("~"), "Desktop")
+    桌面 = 找桌面()
     if not os.path.isdir(桌面):
         print("找不到桌面目录：" + 桌面)
         return 1
@@ -64,16 +177,24 @@ def 主():
     图标 = 找图标(根)
 
     print("桌面：" + 桌面)
-    if IDE:
-        建(桌面, "幼雅IDE", 解释器, '"%s"' % IDE, os.path.dirname(IDE), 图标)
+    if os.name == "nt":
+        if IDE:
+            建lnk(桌面, "幼雅IDE", 解释器, '"%s"' % IDE, os.path.dirname(IDE), 图标)
+        else:
+            print("  [!] 没找到 IDE/*.pyw，跳过 IDE 快捷方式")
+        bat = os.path.join(根, "幼雅.bat")
+        if os.path.exists(bat):
+            建lnk(桌面, "幼雅（终端）", bat, "", 根, 图标)
     else:
-        print("  [!] 没找到 IDE/*.pyw，跳过 IDE 快捷方式")
+        if not IDE:
+            print("  [!] 没找到 IDE/*.pyw，跳过 IDE 图标")
+        建posix(桌面, 根, 解释器, IDE, 图标)
 
-    bat = os.path.join(根, "幼雅.bat")
-    if os.path.exists(bat):
-        建(桌面, "幼雅（终端）", bat, "", 根, 图标)
-
-    print("完事。双击桌面图标即可开始；第一次打开 IDE 若提示选打开方式，选它自带的即可。")
+    print("完事。双击桌面图标即可开始。")
+    if os.name == "nt":
+        print("第一次打开 IDE 若提示选打开方式，选它自带的即可。")
+    elif sys.platform.startswith("linux"):
+        print("有的桌面环境第一次双击会问「是否信任」，选「信任并启动」即可。")
     return 0
 
 
