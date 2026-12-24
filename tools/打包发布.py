@@ -18,8 +18,8 @@ import re
 import shutil
 import zipfile
 
-版本 = "0.12.8"
-包名 = "幼雅-" + 版本
+# 版本号一律从 zwyy/__init__.py 读，这里不再写死（曾经写死成 0.12.8，
+# 结果免安装包外层目录名叫「幼雅-0.12.8」、里面却是新版本）。
 
 跳过目录 = {".git", "__pycache__", "输出", "_备份", ".vscode"}
 跳过后缀 = {".c", ".exe", ".pyc", ".zip", ".bin", ".log", ".vsix"}
@@ -83,6 +83,7 @@ def 源码清单(根, 免安装=False):
 
 
 def 写源码包(根, 输出目录, 名):
+    包名 = "幼雅-" + 名
     if os.name == "nt":
         路径 = os.path.join(输出目录, "youya-%s.zip" % 名)
         n = 0
@@ -224,7 +225,7 @@ def 便携解释器(目标, 源):
 
 
 def 写免安装包(根, 输出目录, python源):
-    暂存 = os.path.join(输出目录, "暂存", 包名)
+    暂存 = os.path.join(输出目录, "暂存", "幼雅-" + 版本号(根))
     if os.path.exists(os.path.dirname(暂存)):
         shutil.rmtree(os.path.dirname(暂存), ignore_errors=True)
     n = 0
