@@ -87,7 +87,7 @@ def 跑解释器(源码, 次=1):
     return 最好, 值
 
 
-def 编译(源码, 名, 优化="-O2", 后缀=""):
+def 编译(源码, 名, 优化=None, 后缀=""):
     os.makedirs(目录, exist_ok=True)
     文件 = os.path.join(目录, 名 + 后缀 + ".zwyy")
     with open(文件, "w", encoding="utf-8") as f:
@@ -96,7 +96,8 @@ def 编译(源码, 名, 优化="-O2", 后缀=""):
     错误 = 检查(树, 文件, 源码)
     if 错误:
         raise SystemExit(f"{名} 没通过类型检查：" + "；".join(e.消息 for e in 错误))
-    exe, _, _ = 构建(树, 文件, 优化=优化, 后缀=后缀)
+    exe, _, _ = 构建(树, 文件, 源码, os.path.join(目录, 名 + 后缀),
+                     优化=优化)
     return exe
 
 

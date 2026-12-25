@@ -293,6 +293,17 @@ typedef struct zy_错 {
     struct zy_错 *原因;
 } zy_错;
 
+/* 错误对象转文本：和解释器 `显示 错误` 的写法对齐（<错误 类型：描述>） */
+static const char *zy_错文(zy_错 *e) {
+    static char 轮[4][420];
+    static int 序 = 0;
+    char *s = 轮[序++ & 3];
+    if (!e) return "<错误>";
+    snprintf(s, sizeof 轮[0], "<错误 %s：%s>",
+             e->类型名[0] ? e->类型名 : "错误", e->描述);
+    return s;
+}
+
 typedef struct zy_框 {
 #if defined(__GNUC__)
     void *缓冲[5];   /* __builtin_setjmp 的缓冲：不走 SEH 解栈，跳得干净 */
@@ -406,12 +417,46 @@ static const char *zy_小数文本(double v) {
 
 static const char *zy_布尔文本(int v) { return v ? "真" : "假"; }
 
-static int64_t zy_整除(int64_t a, int64_t b) {
+/* 整除 / 取模：纯整数实现。
+   以前整除走 floor((double)a/(double)b)，每次都要撞一次浮点转换与 libm 调用，
+   循环里做下标/分块时非常贵；这里用「商 + 余数修正」拿同一份 Python 语义。 */
+static inline int64_t zy_整除(int64_t a, int64_t b) {
     if (b == 0) zy_致命("除数为 0");
-    return (int64_t)floor((double)a / (double)b);
+    int64_t q = a / b, r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) q--;
+    return q;
 }
 
-static int64_t zy_取模(int64_t a, int64_t b) {
+/* 信任版：除数已经声明 `非零`，省掉零检查 */
+/* 值域守卫：只有在 `--严格限制` 时才真的插检查（宏打开），
+   平时是空函数体，内联后一个字节都不留。标了 `不越界` 的变量不出这行。 */
+static inline void zy_界(int64_t v, int64_t 下, int64_t 上, const char *名) {
+#ifdef ZY_严格限制
+    if (v < 下 || v > 上) {
+        static char zy_界缓[256];
+        snprintf(zy_界缓, sizeof zy_界缓,
+                 "值域越界：%s = %lld，允许 [%lld, %lld]",
+                 名, (long long)v, (long long)下, (long long)上);
+        zy_致命(zy_界缓);
+    }
+#else
+    (void)v; (void)下; (void)上; (void)名;
+#endif
+}
+
+static inline int64_t zy_整qu(int64_t a, int64_t b) {
+    int64_t q = a / b, r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) q--;
+    return q;
+}
+
+static inline int64_t zy_模qu(int64_t a, int64_t b) {
+    int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) r += b;
+    return r;
+}
+
+static inline int64_t zy_取模(int64_t a, int64_t b) {
     if (b == 0) zy_致命("取模的除数为 0");
     int64_t r = a % b;
     if (r != 0 && ((r < 0) != (b < 0))) r += b;   /* Python 语义：结果跟随除数符号 */
@@ -437,25 +482,30 @@ static void zy_致命(const char *消息) {
     zy_抛(&e);
 }
 
-/* 整数溢出：幼雅语义是「64 位，越界就报错」；`--允许溢出` 时按 C 那样绕回 */
-static int zy_溢出允许 = 0;
+/* 整数溢出：幼雅语义是「64 位，越界就报错」；`--允许溢出` 时按 C 那样绕回。
+   由编译期的 -DZY_溢出允许 决定，是常量——这样 `if (… && !zy_溢出允许)`
+   在允许溢出时会被编译器整个删掉，热循环里不再有分支。 */
+#ifndef ZY_溢出允许
+#define ZY_溢出允许 0
+#endif
+static const int zy_溢出允许 = ZY_溢出允许;
 
 
-static int64_t zy_整加(int64_t a, int64_t b) {
+static inline int64_t zy_整加(int64_t a, int64_t b) {
     int64_t r;
     if (__builtin_add_overflow(a, b, &r) && !zy_溢出允许)
         zy_致命("整数溢出：加法的结果超出 64 位整数范围");
     return r;
 }
 
-static int64_t zy_整减(int64_t a, int64_t b) {
+static inline int64_t zy_整减(int64_t a, int64_t b) {
     int64_t r;
     if (__builtin_sub_overflow(a, b, &r) && !zy_溢出允许)
         zy_致命("整数溢出：减法的结果超出 64 位整数范围");
     return r;
 }
 
-static int64_t zy_整乘(int64_t a, int64_t b) {
+static inline int64_t zy_整乘(int64_t a, int64_t b) {
     int64_t r;
     if (__builtin_mul_overflow(a, b, &r) && !zy_溢出允许)
         zy_致命("整数溢出：乘法的结果超出 64 位整数范围");
@@ -487,12 +537,14 @@ enum { ZY_空 = 0, ZY_整数 = 1, ZY_小数 = 2, ZY_布尔 = 3, ZY_文本 = 4, Z
 
 typedef struct zy_值 {
     int64_t kind;
-    int64_t i;
-    double  d;
-    const char *s;
-    struct zy_列表 *l;
-    struct zy_字典 *m;
-    struct zy_元组 *u;
+    union {                     /* 一个值只会是其中一种，共用一块内存 */
+        int64_t i;              /* 整数 / 布尔 */
+        double  d;              /* 小数 */
+        struct zy_列表 *l;
+        struct zy_字典 *m;
+        struct zy_元组 *u;
+    };
+    const char *s;              /* 文本内容 / 实例的类名 */
 } zy_值;
 
 typedef struct zy_元组 {
@@ -566,6 +618,151 @@ static zy_值 zy_列表取(zy_列表 *l, int64_t i) {
 
 static void zy_列表设(zy_列表 *l, int64_t i, zy_值 v) {
     l->a[zy_下界(l, i, 0)] = v;
+}
+
+/* ---------------- 整数列：`列表<整数>` 的连续存储 ----------------
+   普通列表每个元素是一个 24 字节的 zy_值，整数列表 30 万次追加/求和
+   会一路踩缓存；这里换成连续的 int64，一个元素 8 字节，和手写 C 同构。*/
+typedef struct { int64_t *a; size_t n, cap; } zy_整列;
+
+static zy_整列 *zy_整列新(void) {
+    zy_整列 *z = (zy_整列 *)malloc(sizeof(zy_整列));
+    z->n = 0; z->cap = 4;
+    z->a = (int64_t *)malloc((size_t)z->cap * sizeof(int64_t));
+    return z;
+}
+
+static void zy_整列备(zy_整列 *z, size_t 需) {
+    if (需 <= z->cap) return;
+    while (z->cap < 需) z->cap *= 2;
+    z->a = (int64_t *)realloc(z->a, z->cap * sizeof(int64_t));
+}
+
+static void zy_整列加(zy_整列 *z, int64_t v) {
+    zy_整列备(z, z->n + 1);
+    z->a[z->n++] = v;
+}
+
+static int64_t zy_整列界(zy_整列 *z, int64_t i) {
+    int64_t 上 = (int64_t)z->n - 1;
+    if (i < 0) i += (int64_t)z->n;
+    if (i < 0 || i > 上) {
+        char b[128];
+        snprintf(b, sizeof b, "索引 %lld 超出范围（长度 %lld）",
+                 (long long)i, (long long)z->n);
+        zy_致命(b);
+    }
+    return i;
+}
+
+static int64_t zy_整列取(zy_整列 *z, int64_t i) {
+    return z->a[zy_整列界(z, i)];
+}
+
+static void zy_整列设(zy_整列 *z, int64_t i, int64_t v) {
+    z->a[zy_整列界(z, i)] = v;
+}
+
+static zy_列表 *zy_整列出值(zy_整列 *z) {
+    zy_列表 *l = zy_列表新();
+    for (size_t i = 0; i < z->n; i++) zy_列表增(l, zy_值整(z->a[i]));
+    return l;
+}
+
+static int64_t zy_整列和(zy_整列 *z) {
+    int64_t 总 = 0;
+    for (size_t i = 0; i < z->n; i++) 总 += z->a[i];
+    return 总;
+}
+
+/* ---- 整列（列表<整数> 的连续 int64 存储）上的列表方法 ----
+   语义要和普通列表一模一样，不然「加了标注就少一堆方法」等于挖坑。*/
+static void zy_整列插(zy_整列 *z, int64_t i, int64_t v) {
+    int64_t 长 = (int64_t)z->n;
+    if (i < 0) i += 长;
+    if (i < 0) i = 0;
+    if (i > 长) i = 长;
+    zy_整列备(z, z->n + 1);
+    memmove(&z->a[i + 1], &z->a[i], (size_t)(长 - i) * sizeof(int64_t));
+    z->a[i] = v;
+    z->n++;
+}
+
+static int64_t zy_整列查(zy_整列 *z, int64_t v) {
+    for (size_t i = 0; i < z->n; i++) if (z->a[i] == v) return (int64_t)i;
+    return -1;
+}
+
+static int64_t zy_整列计(zy_整列 *z, int64_t v) {
+    int64_t 个 = 0;
+    for (size_t i = 0; i < z->n; i++) if (z->a[i] == v) 个++;
+    return 个;
+}
+
+static int zy_整列含(zy_整列 *z, int64_t v) {
+    return zy_整列查(z, v) >= 0;
+}
+
+static void zy_整列删(zy_整列 *z, int64_t v) {
+    int64_t 位 = zy_整列查(z, v);
+    if (位 < 0) zy_致命("列表里没有这个整数");
+    memmove(&z->a[位], &z->a[位 + 1],
+            (size_t)((int64_t)z->n - 位 - 1) * sizeof(int64_t));
+    z->n--;
+}
+
+static void zy_整列清(zy_整列 *z) { z->n = 0; }
+
+static void zy_整列倒(zy_整列 *z) {
+    for (size_t i = 0, j = z->n ? z->n - 1 : 0; i < j; i++, j--) {
+        int64_t t = z->a[i]; z->a[i] = z->a[j]; z->a[j] = t;
+    }
+}
+
+static int zy_整列比(const void *x, const void *y) {
+    int64_t a = *(const int64_t *)x, b = *(const int64_t *)y;
+    return (a > b) - (a < b);
+}
+
+static void zy_整列排(zy_整列 *z, int 倒序) {
+    qsort(z->a, z->n, sizeof(int64_t), zy_整列比);
+    if (倒序) zy_整列倒(z);
+}
+
+static zy_整列 *zy_整列复(zy_整列 *z) {
+    zy_整列 *新 = zy_整列新();
+    zy_整列备(新, z->n);
+    if (z->n) memcpy(新->a, z->a, z->n * sizeof(int64_t));
+    新->n = z->n;
+    return 新;
+}
+
+static zy_整列 *zy_整列后加(zy_整列 *z, int64_t v) {
+    zy_整列 *新 = zy_整列复(z);
+    zy_整列加(新, v);
+    return 新;
+}
+
+static zy_整列 *zy_整列后倒(zy_整列 *z) {
+    zy_整列 *新 = zy_整列复(z);
+    zy_整列倒(新);
+    return 新;
+}
+
+static zy_整列 *zy_整列后排(zy_整列 *z, int 倒序) {
+    zy_整列 *新 = zy_整列复(z);
+    zy_整列排(新, 倒序);
+    return 新;
+}
+
+static int64_t zy_整列弹(zy_整列 *z, int 有下标, int64_t i) {
+    if (!z->n) zy_致命("空列表不能弹出");
+    int64_t 位 = 有下标 ? zy_整列界(z, i) : (int64_t)z->n - 1;
+    int64_t v = z->a[位];
+    memmove(&z->a[位], &z->a[位 + 1],
+            (size_t)((int64_t)z->n - 位 - 1) * sizeof(int64_t));
+    z->n--;
+    return v;
 }
 
 static void zy_列表插(zy_列表 *l, int64_t i, zy_值 v) {
@@ -700,6 +897,18 @@ static zy_列表 *zy_列表造(int64_t 个数, zy_值 *项) {
 static zy_列表 *zy_区间(int64_t 起, int64_t 止) {
     zy_列表 *l = zy_列表新();
     for (int64_t k = 起; k < 止; k++) zy_列表增(l, zy_值整(k));
+    return l;
+}
+
+/* 区间带步长：和解释器一样按 Python range 的口径，步长可负 */
+static zy_列表 *zy_区间步(int64_t 起, int64_t 止, int64_t 步) {
+    zy_列表 *l = zy_列表新();
+    if (步 == 0) zy_致命("区间步长不能是 0");
+    if (步 > 0) {
+        for (int64_t k = 起; k < 止; k += 步) zy_列表增(l, zy_值整(k));
+    } else {
+        for (int64_t k = 起; k > 止; k += 步) zy_列表增(l, zy_值整(k));
+    }
     return l;
 }
 
@@ -994,6 +1203,33 @@ static int zy_字典等(struct zy_字典 *a, struct zy_字典 *b) {
 /* ---------------- 值的文本化（与解释器的 检视 对齐） ---------------- */
 
 typedef struct { char *p; size_t n, cap; } zy_缓;
+
+/* 已知长度的写：跳过 strlen，拼 `"行{i}"` 这种热路径时省一半开销 */
+static void zy_缓写字(zy_缓 *b, const char *s, size_t k) {
+    if (b->n + k + 1 > b->cap) {
+        while (b->n + k + 1 > b->cap) b->cap = b->cap ? b->cap * 2 : 64;
+        b->p = (char *)realloc(b->p, b->cap);
+    }
+    memcpy(b->p + b->n, s, k);
+    b->n += k;
+    b->p[b->n] = 0;
+}
+
+static void zy_缓写整(zy_缓 *b, int64_t v) {
+    char t[32];
+    int k = snprintf(t, sizeof t, "%lld", (long long)v);
+    zy_缓写字(b, t, (size_t)k);
+}
+
+static void zy_缓写小(zy_缓 *b, double v) {
+    char t[64];
+    int k;
+    if (v == (double)(int64_t)v && fabs(v) < 1e15)
+        k = snprintf(t, sizeof t, "%lld.0", (long long)v);
+    else
+        k = snprintf(t, sizeof t, "%g", v);
+    zy_缓写字(b, t, (size_t)k);
+}
 
 static void zy_缓写(zy_缓 *b, const char *s) {
     size_t k = strlen(s);
@@ -2094,6 +2330,18 @@ static int64_t zy_整值(zy_值 v) {
     return x;
 }
 
+/* 任意值取下标：解析JSON、内嵌语言回传的值都是「任意」，取下标走这里 */
+static zy_值 zy_值索引(zy_值 物, zy_值 键) {
+    switch (物.kind) {
+    case ZY_列表: return zy_列表取(物.l, zy_整值(键));
+    case ZY_元组: return zy_元组取(物.u, zy_整值(键));
+    case ZY_字典: return zy_字典取(物.m, 键);
+    case ZY_文本: return zy_值文(zy_文取(物.s ? 物.s : "", zy_整值(键)));
+    default: zy_致命("这种值不能取下标");
+    }
+    return 物;
+}
+
 static double zy_小值(zy_值 v) {
     double x;
     if (!zy_试小值(v, &x)) zy_致命("这个值不能转成小数");
@@ -2340,6 +2588,24 @@ static const char *zy_连接文(zy_列表 *l, const char *分隔) {
         zy_值显写(&b, l->a[i]);
     }
     return zy_缓取(&b);
+}
+
+/* 带序号：〔(起点+i, 元素)〕，和解释器的 `带序号` 一致 */
+static zy_列表 *zy_带序号(zy_列表 *l, int64_t 起) {
+    zy_列表 *出 = zy_列表新();
+    if (!l) return 出;
+    for (int64_t i = 0; i < l->n; i++) {
+        zy_值 两[2];
+        两[0] = zy_值整(起 + i);
+        两[1] = l->a[i];
+        zy_列表增(出, zy_值元组(zy_元组造(2, 两)));
+    }
+    return 出;
+}
+
+/* 整列连接：转成列表再拼，语义和普通列表一致 */
+static const char *zy_整列连文(zy_整列 *z, const char *隔) {
+    return zy_连接文(zy_整列出值(z), 隔 ? 隔 : "");
 }
 
 static int zy_空值(zy_值 v) {
@@ -3405,4 +3671,288 @@ static int zy_正则契(const char *模式, const char *文本) {
     (void)定头;
     return 止 == t.n;
 }
+
+/* ---------------------------------------------------------------- 裸内存
+   给底层开发用的：自己分配、自己按字节/字读写、自己移位。只在
+   `构建工程` 里开放——普通文件走 Python 那套，碰不到指针。
+   `址` 一律是整数，0 表示空指针。 */
+static int64_t zy_内存分配(int64_t n) {
+    void *p = malloc((size_t)(n > 0 ? n : 1));
+    if (!p) zy_致命("malloc 失败：内存不够了");
+    return (int64_t)(intptr_t)p;
+}
+static void zy_内存释放(int64_t 址) { if (址) free((void *)(intptr_t)址); }
+static int64_t zy_内存读1(int64_t 址, int64_t 偏) {
+    return (int64_t)*(const unsigned char *)(intptr_t)(址 + 偏);
+}
+static void zy_内存写1(int64_t 址, int64_t 偏, int64_t v) {
+    *(unsigned char *)(intptr_t)(址 + 偏) = (unsigned char)v;
+}
+static int64_t zy_内存读4(int64_t 址, int64_t 偏) {
+    int32_t v; memcpy(&v, (const void *)(intptr_t)(址 + 偏), 4); return (int64_t)v;
+}
+static void zy_内存写4(int64_t 址, int64_t 偏, int64_t v) {
+    int32_t w = (int32_t)v; memcpy((void *)(intptr_t)(址 + 偏), &w, 4);
+}
+static int64_t zy_内存读8(int64_t 址, int64_t 偏) {
+    int64_t v; memcpy(&v, (const void *)(intptr_t)(址 + 偏), 8); return v;
+}
+static void zy_内存写8(int64_t 址, int64_t 偏, int64_t v) {
+    memcpy((void *)(intptr_t)(址 + 偏), &v, 8);
+}
+static double zy_内存读双(int64_t 址, int64_t 偏) {
+    double v; memcpy(&v, (const void *)(intptr_t)(址 + 偏), 8); return v;
+}
+static void zy_内存写双(int64_t 址, int64_t 偏, double v) {
+    memcpy((void *)(intptr_t)(址 + 偏), &v, 8);
+}
+static void zy_内存复制(int64_t 到, int64_t 从, int64_t n) {
+    if (n > 0) memmove((void *)(intptr_t)到, (const void *)(intptr_t)从, (size_t)n);
+}
+static void zy_内存填(int64_t 址, int64_t 字节, int64_t n) {
+    if (n > 0) memset((void *)(intptr_t)址, (int)字节, (size_t)n);
+}
+static int64_t zy_内存比较(int64_t a, int64_t b, int64_t n) {
+    return n > 0 ? (int64_t)memcmp((const void *)(intptr_t)a,
+                                  (const void *)(intptr_t)b, (size_t)n) : 0;
+}
+/* CPU 自己走的周期数（纳秒精度的性能测量就靠它） */
+static int64_t zy_周期计数(void) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    unsigned lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return (int64_t)(((uint64_t)hi << 32) | lo);
+#elif defined(__aarch64__)
+    int64_t v;
+    __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
+    return (int64_t)clock();
+#endif
+}
+/* CPU 厂商串（GenuineIntel / AuthenticAMD），取不到就是空串 */
+static const char *zy_厂商串(void) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    static char 出[13];
+    if (!出[0]) {
+        unsigned a, b, c, d;
+        __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                             : "a"(0));
+        memcpy(出, &b, 4); memcpy(出 + 4, &d, 4); memcpy(出 + 8, &c, 4);
+        出[12] = 0;
+    }
+    return 出;
+#else
+    return "";
+#endif
+}
+
+/* ---------------------------------------------------------------- 多核
+   `并行 遍历` 要真的把活分给多个核。这里是最薄的一层：
+   核数、锁、以及「把 [0,总) 切成 N 段各开一条线程」。
+   POSIX 走 pthread，Windows 走 CreateThread，接口一样。 */
+#ifdef _WIN32
+#include <windows.h>
+static int zy_核数(void) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (int)si.dwNumberOfProcessors;
+}
+#else
+#include <pthread.h>
+#include <unistd.h>
+static int zy_核数(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)n : 1;
+}
+#endif
+
+/* ---- 锁 ---- */
+#ifdef _WIN32
+typedef CRITICAL_SECTION zy_锁;
+static zy_锁 *zy_锁新(void) {
+    zy_锁 *l = (zy_锁 *)malloc(sizeof(zy_锁));
+    if (!l) zy_致命("锁分配失败");
+    InitializeCriticalSection(l);
+    return l;
+}
+static void zy_锁加(zy_锁 *l) { if (l) EnterCriticalSection(l); }
+static void zy_锁解(zy_锁 *l) { if (l) LeaveCriticalSection(l); }
+static int zy_锁试(zy_锁 *l) { return l ? TryEnterCriticalSection(l) : 0; }
+static void zy_锁扔(zy_锁 *l) {
+    if (l) { DeleteCriticalSection(l); free(l); }
+}
+#else
+typedef pthread_mutex_t zy_锁;
+static zy_锁 *zy_锁新(void) {
+    zy_锁 *l = (zy_锁 *)malloc(sizeof(zy_锁));
+    if (!l) zy_致命("锁分配失败");
+    pthread_mutex_init(l, NULL);
+    return l;
+}
+static void zy_锁加(zy_锁 *l) { if (l) pthread_mutex_lock(l); }
+static void zy_锁解(zy_锁 *l) { if (l) pthread_mutex_unlock(l); }
+static int zy_锁试(zy_锁 *l) { return l ? (pthread_mutex_trylock(l) == 0) : 0; }
+static void zy_锁扔(zy_锁 *l) {
+    if (l) { pthread_mutex_destroy(l); free(l); }
+}
+#endif
+
+/* ---- 打印锁 ----
+   并行块里几条线程同时 `显示` 会把一行劈成两半（"12\n34\n" 变 "132\n4\n"）。
+   整行套一把锁，单线程时它就是没竞争的空转，开销可以忽略。
+   用静态初始化的锁：不 malloc、不 init，进程一启动就是可用的。 */
+#ifdef _WIN32
+static CRITICAL_SECTION zy_打印静;
+static int zy_打印就绪 = 0;
+static void zy_打印备(void) {
+    if (!zy_打印就绪) { InitializeCriticalSection(&zy_打印静); zy_打印就绪 = 1; }
+}
+static void zy_打印行(const char *s) {
+    if (zy_打印就绪) EnterCriticalSection(&zy_打印静);
+    fputs(s, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+    if (zy_打印就绪) LeaveCriticalSection(&zy_打印静);
+}
+#else
+static pthread_mutex_t zy_打印静 = PTHREAD_MUTEX_INITIALIZER;
+static void zy_打印备(void) { }
+static void zy_打印行(const char *s) {
+    pthread_mutex_lock(&zy_打印静);
+    fputs(s, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+    pthread_mutex_unlock(&zy_打印静);
+}
+#endif
+
+/* ---- 分片并行 ---- */
+typedef void (*zy_分片)(int64_t 起, int64_t 止);
+typedef struct { zy_分片 f; int64_t 起; int64_t 止; } zy_片环;
+
+#ifdef _WIN32
+static DWORD WINAPI zy_片跑(LPVOID p) {
+    zy_片环 *e = (zy_片环 *)p;
+    e->f(e->起, e->止);
+    return 0;
+}
+#else
+static void *zy_片跑(void *p) {
+    zy_片环 *e = (zy_片环 *)p;
+    e->f(e->起, e->止);
+    return NULL;
+}
+#endif
+
+#define ZY_最多线 64
+static void zy_并行(zy_分片 f, int64_t 总) {
+    if (总 <= 0 || !f) return;
+    /* 太小就别开线程了：建线程 + 交给调度器 的开销比干活还贵。
+       两万以下是经验值，纯 8 字节元素的简单循环基本打平。 */
+    if (总 < 20000) { f(0, 总); return; }
+    int 线 = zy_核数();
+    if (线 > ZY_最多线) 线 = ZY_最多线;
+    if ((int64_t)线 > 总) 线 = (int)总;
+    if (线 <= 1) { f(0, 总); return; }
+
+    zy_片环 环[ZY_最多线];
+#ifdef _WIN32
+    HANDLE 手[ZY_最多线];
+#else
+    pthread_t 手[ZY_最多线];
+#endif
+    int64_t 段 = 总 / 线, 余 = 总 % 线, 起 = 0;
+    int 用 = 0;
+    for (int i = 0; i < 线; i++) {
+        int64_t 长 = 段 + (i < 余 ? 1 : 0);
+        环[i].f = f;
+        环[i].起 = 起;
+        环[i].止 = 起 + 长;
+#ifdef _WIN32
+        手[i] = CreateThread(NULL, 0, zy_片跑, &环[i], 0, NULL);
+        if (!手[i]) { f(环[i].起, 环[i].止); }
+#else
+        if (pthread_create(&手[i], NULL, zy_片跑, &环[i]) != 0) {
+            f(环[i].起, 环[i].止);       /* 开不出线程就自己干这一段 */
+            手[i] = 0;
+        }
+#endif
+        用++;
+        起 += 长;
+    }
+    for (int i = 0; i < 用; i++) {
+#ifdef _WIN32
+        if (手[i]) { WaitForSingleObject(手[i], INFINITE); CloseHandle(手[i]); }
+#else
+        if (手[i]) pthread_join(手[i], NULL);
+#endif
+    }
+}
+
+/* ---- 带线程号的并行（归约用）----
+   求和/最大/最小 这类是「每片算一个局部结果，最后合并」，
+   分片函数必须知道自己是第几片——不然结果往哪放都不知道。 */
+typedef void (*zy_分片带线)(int, int64_t, int64_t);
+typedef struct { zy_分片带线 f; int 线; int64_t 起; int64_t 止; } zy_片环2;
+
+#ifdef _WIN32
+static DWORD WINAPI zy_片跑2(LPVOID p) {
+    zy_片环2 *e = (zy_片环2 *)p;
+    e->f(e->线, e->起, e->止);
+    return 0;
+}
+#else
+static void *zy_片跑2(void *p) {
+    zy_片环2 *e = (zy_片环2 *)p;
+    e->f(e->线, e->起, e->止);
+    return NULL;
+}
+#endif
+
+/* 返回实际开了几条线程（数据太小就是 1，主线程自己干完） */
+static int zy_并行带(zy_分片带线 f, int64_t 总) {
+    if (总 <= 0 || !f) return 0;
+    if (总 < 20000) { f(0, 0, 总); return 1; }
+    int 线 = zy_核数();
+    if (线 > ZY_最多线) 线 = ZY_最多线;
+    if ((int64_t)线 > 总) 线 = (int)总;
+    if (线 <= 1) { f(0, 0, 总); return 1; }
+
+    zy_片环2 环[ZY_最多线];
+#ifdef _WIN32
+    HANDLE 手[ZY_最多线];
+#else
+    pthread_t 手[ZY_最多线];
+#endif
+    int64_t 段 = 总 / 线, 余 = 总 % 线, 起 = 0;
+    int 用 = 0;
+    for (int i = 0; i < 线; i++) {
+        int64_t 长 = 段 + (i < 余 ? 1 : 0);
+        环[i].f = f;
+        环[i].线 = i;
+        环[i].起 = 起;
+        环[i].止 = 起 + 长;
+#ifdef _WIN32
+        手[i] = CreateThread(NULL, 0, zy_片跑2, &环[i], 0, NULL);
+        if (!手[i]) f(i, 环[i].起, 环[i].止);
+#else
+        if (pthread_create(&手[i], NULL, zy_片跑2, &环[i]) != 0) {
+            f(i, 环[i].起, 环[i].止);
+            手[i] = 0;
+        }
+#endif
+        用++;
+        起 += 长;
+    }
+    for (int i = 0; i < 用; i++) {
+#ifdef _WIN32
+        if (手[i]) { WaitForSingleObject(手[i], INFINITE); CloseHandle(手[i]); }
+#else
+        if (手[i]) pthread_join(手[i], NULL);
+#endif
+    }
+    return 用;
+}
+
 """

@@ -57,6 +57,173 @@ class 服务对象:
         return f"<服务 端口{self.端口}>"
 
 
+class 请求对象:
+    """一次 HTTP 请求（0.12.22）。
+
+    和 C 原生版同名同语义，两边可以写成一份代码：
+        请 = 服务.等请求(服)
+        显示 请.路径()
+        请.回文本("你好")
+    方法都挂成 `内置函数`，这样 `请.路径()` 在解释器里也能直接调。
+    """
+
+    def __init__(self, 套接字, 地址):
+        self.套接字 = 套接字
+        self.地址 = 地址
+        self.法 = ""
+        self.路 = "/"
+        self.查 = ""
+        self.头文 = ""
+        self.体 = ""
+        self.已回 = False
+        self._读()
+        self.路径 = 内置函数("路径", lambda I, 参, 标, n: self.路)
+        self.方法 = 内置函数("方法", lambda I, 参, 标, n: self.法)
+        self.正文 = 内置函数("正文", lambda I, 参, 标, n: self.体)
+        self.体长 = 内置函数("体长", lambda I, 参, 标, n: len(self.体))
+        self.查询 = 内置函数("查询", self._取查询)
+        self.头 = 内置函数("头", self._取头)
+        self.回 = 内置函数("回", self._回)
+        self.回文本 = 内置函数("回文本", self._回文)
+        self.回页面 = 内置函数("回页面", self._回页)
+        self.回JSON = 内置函数("回JSON", self._回JSON)
+        self.回文件 = 内置函数("回文件", self._回文件)
+        self.关闭 = 内置函数("关闭", self._关闭)
+
+    def __repr__(self):
+        return f"<请求 {self.法} {self.路}>"
+
+    def _读(self):
+        套 = self.套接字
+        块 = b""
+        while b"\r\n\r\n" not in 块:
+            收 = 套.recv(8192)
+            if not 收:
+                break
+            块 += 收
+            if len(块) > (1 << 20):
+                break
+        头尾 = 块.find(b"\r\n\r\n")
+        if 头尾 < 0:
+            self.头文 = 块.decode("utf-8", "replace")
+            余 = b""
+        else:
+            self.头文 = 块[:头尾].decode("utf-8", "replace")
+            余 = 块[头尾 + 4:]
+        行们 = self.头文.split("\r\n")
+        if 行们 and 行们[0]:
+            段 = 行们[0].split(" ")
+            if len(段) >= 2:
+                self.法 = 段[0]
+                目 = 段[1]
+                if "?" in 目:
+                    目, self.查 = 目.split("?", 1)
+                from urllib.parse import unquote
+                self.路 = unquote(目) or "/"
+        要 = 0
+        for 行 in 行们[1:]:
+            if ":" in 行:
+                键, 值 = 行.split(":", 1)
+                if 键.strip().lower() == "content-length":
+                    try:
+                        要 = int(值.strip() or 0)
+                    except ValueError:
+                        要 = 0
+        体 = 余
+        while len(体) < 要:
+            收 = 套.recv(min(65536, 要 - len(体)))
+            if not 收:
+                break
+            体 += 收
+        self.体 = 体[:要].decode("utf-8", "replace") if 要 else ""
+
+    def _取查询(self, I, 参, 标, n):
+        from urllib.parse import unquote_plus
+        名 = str(参[0]) if 参 else ""
+        for 段 in self.查.split("&"):
+            if "=" not in 段:
+                continue
+            键, 值 = 段.split("=", 1)
+            # 键也要解码后比：浏览器把中文键转成 %E5%90%8D 这种
+            if unquote_plus(键) == 名:
+                return unquote_plus(值)
+        return ""
+
+    def _取头(self, I, 参, 标, n):
+        名 = str(参[0]).lower() if 参 else ""
+        for 行 in self.头文.split("\r\n")[1:]:
+            if ":" in 行:
+                键, 值 = 行.split(":", 1)
+                if 键.strip().lower() == 名:
+                    return 值.strip()
+        return ""
+
+    def _发(self, 状态, 正文, 类型):
+        if self.已回:
+            return
+        self.已回 = True
+        try:
+            self.套接字.sendall(
+                _打包响应(int(状态), str(正文), str(类型)))
+        except OSError:
+            pass
+        try:
+            self.套接字.close()
+        except OSError:
+            pass
+
+    def _回(self, I, 参, 标, n):
+        if len(参) < 2:
+            _错(I, n, "`回` 要写 `请.回(状态, 类型, 正文)` 三个参数")
+        状态 = int(参[0]) if 参 else 200
+        类型 = str(参[1]) if len(参) > 1 else "text/plain; charset=utf-8"
+        正文 = str(参[2]) if len(参) > 2 else ""
+        self._发(状态, 正文, 类型)
+        return None
+
+    def _回文(self, I, 参, 标, n):
+        self._发(200, str(参[0]) if 参 else "", "text/plain; charset=utf-8")
+        return None
+
+    def _回页(self, I, 参, 标, n):
+        self._发(200, str(参[0]) if 参 else "", "text/html; charset=utf-8")
+        return None
+
+    def _回JSON(self, I, 参, 标, n):
+        import json
+        文 = json.dumps(参[0] if 参 else None, ensure_ascii=False)
+        self._发(200, 文, "application/json; charset=utf-8")
+        return None
+
+    def _回文件(self, I, 参, 标, n):
+        路 = str(参[0]) if 参 else ""
+        后缀 = 路.rsplit(".", 1)[-1].lower() if "." in 路 else ""
+        类型 = {"html": "text/html; charset=utf-8",
+                "htm": "text/html; charset=utf-8",
+                "css": "text/css; charset=utf-8",
+                "js": "application/javascript; charset=utf-8",
+                "json": "application/json; charset=utf-8",
+                "png": "image/png", "jpg": "image/jpeg",
+                "jpeg": "image/jpeg", "svg": "image/svg+xml",
+                "txt": "text/plain; charset=utf-8"}.get(
+                    后缀, "application/octet-stream")
+        try:
+            with open(路, "r", encoding="utf-8", newline="") as f:
+                正文 = f.read()
+        except OSError:
+            self._发(404, "404 没有这个文件", "text/plain; charset=utf-8")
+            return None
+        self._发(200, 正文, 类型)
+        return None
+
+    def _关闭(self, I, 参, 标, n):
+        try:
+            self.套接字.close()
+        except OSError:
+            pass
+        return None
+
+
 def _要监听(I, 节点, 对象):
     if not isinstance(对象, 监听对象):
         _错(I, 节点,
@@ -207,6 +374,36 @@ def _模块服务(I):
             _错(I2, 节点, f"发送失败：{e}", "对方可能已经关掉了连接")
         return None
 
+    def 开服务(I2, 参, 标, 节点):
+        _个(I2, 节点, 参, 1, 2, "开服务")
+        端口 = 参[0]
+        if not isinstance(端口, int) or isinstance(端口, bool):
+            _错(I2, 节点, f"`开服务` 要端口号（整数），这里是「{类型名(端口)}」")
+        地址 = 参[1] if len(参) > 1 else "0.0.0.0"
+        try:
+            套 = _造监听(端口, 地址)
+        except OSError as e:
+            _错(I2, 节点, f"端口 {端口} 用不了：{e}",
+                "换个端口（比如 8000、8080、9000）")
+        return 监听对象(套, 端口)
+
+    def 等请求(I2, 参, 标, 节点):
+        _个(I2, 节点, 参, 1, 1, "等请求")
+        列 = _要监听(I2, 节点, 参[0])
+        while True:
+            try:
+                套, 址 = 列.套接字.accept()
+                套.settimeout(30)
+                return 请求对象(套, 址)
+            except socket.timeout:
+                continue
+            except OSError as e:
+                _错(I2, 节点, f"等请求失败：{e}", "监听是不是已经被关掉了")
+
+    def 解码(I2, 参, 标, 节点):
+        from urllib.parse import unquote_plus
+        return unquote_plus(str(参[0]) if 参 else "")
+
     def 关闭(I2, 参, 标, 节点):
         _个(I2, 节点, 参, 1, 1, "关闭")
         对象 = 参[0]
@@ -349,6 +546,10 @@ def _模块服务(I):
 
     return 模块("服务", {
         "监听": 内置函数("监听", 监听),
+        "开服务": 内置函数("开服务", 开服务),
+        "开服务器": 内置函数("开服务", 开服务),
+        "等请求": 内置函数("等请求", 等请求),
+        "解码": 内置函数("解码", 解码),
         "接受": 内置函数("接受", 接受),
         "接收": 内置函数("接收", 接收),
         "接收字节": 内置函数("接收字节", 接收字节),

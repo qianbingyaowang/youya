@@ -13,6 +13,7 @@
 但 `全局` 环境是同一个对象——这是能安全并发的关键。
 """
 
+import os
 import threading
 import time as _time
 
@@ -388,7 +389,26 @@ def _模块并发(I):
             raise e
         return not 有
 
+    def 核数(I2=None, 参=None, 标=None, 节点=None):
+        return os.cpu_count() or 1
+
+    def 新建锁(I2=None, 参=None, 标=None, 节点=None):
+        return 锁对象()
+
+    def 释放锁(I2=None, 参=None, 标=None, 节点=None):
+        return None
+
+    def 试锁(I2=None, 参=None, 标=None, 节点=None):
+        锁 = 参[0] if 参 else None
+        if not isinstance(锁, 锁对象):
+            return False
+        return 锁.锁.acquire(blocking=False)
+
     return 模块("并发", {
+        "核数": 内置函数("核数", 核数),
+        "新建锁": 内置函数("新建锁", 新建锁),
+        "释放锁": 内置函数("释放锁", 释放锁),
+        "试锁": 内置函数("试锁", 试锁),
         "开": 内置函数("开", 开),
         "等": 内置函数("等", 等),
         "都等": 内置函数("都等", 都等),

@@ -18,15 +18,25 @@ import re
 import shutil
 import zipfile
 
-# 版本号一律从 zwyy/__init__.py 读，这里不再写死（曾经写死成 0.12.8，
-# 结果免安装包外层目录名叫「幼雅-0.12.8」、里面却是新版本）。
+版本 = ""          # 占位：真正的版本号统一从 zwyy/__init__.py 读（见 版本号()）
+包名 = "幼雅"       # 占位：下面会按真实版本号重算，别在这里写死
 
-跳过目录 = {".git", "__pycache__", "输出", "_备份", ".vscode"}
-跳过后缀 = {".c", ".exe", ".pyc", ".zip", ".bin", ".log", ".vsix"}
+跳过目录 = {".git", "__pycache__", "输出", "_备份", ".vscode", ".tmp-tool-results",
+            "幼雅手机版", "教学AI", "s2.zip", "s3.zip"}
+跳过后缀 = {".c", ".exe", ".pyc", ".zip", ".bin", ".log", ".vsix",
+            ".db", ".sqlite", ".o", ".so"}
 # 开发时留在根目录的临时散件（_压1.zwyy、a.txt 之类）一个都不许进发布包：
 # 根目录下以 _ 开头的文件、以及下面点名的几个散件直接跳过。
 跳过头字母 = "_"
-跳过文件 = {"a.txt"}
+跳过文件 = {"a.txt", "句.txt"}
+# 根目录只认这几个文件。以前是「黑名单」，测试跑出来的 练.txt / 问候.txt / 日志.txt
+# 一个不留神就混进发布包，所以改成白名单：新增要发布的根文件，必须显式加到这里。
+根白名单 = {
+    "README.md", "LICENSE", "先看我.txt", "语言规范v0.1.md",
+    "幼雅.py", "幼雅.bat", "幼雅.sh", "幼雅IDE.sh", "创建桌面快捷方式.sh",
+}
+# 根目录上放着的测试垃圾（截图、试出来的小文件）也不许进包
+根跳过后缀 = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".db"}
 
 免安装去掉 = {"幼雅.bat"}
 
@@ -62,9 +72,15 @@ def 版本号(根):
 def 该收(rel, 保留, 免安装=False):
     if 免安装 and rel in 免安装去掉:
         return False
+    if ":" in rel or "\\" in rel:
+        return False      # D:\dev\tmp\x.py 这类误同步进来的绝对路径，一律不收
     上层 = os.path.dirname(rel)
     if 上层 == "":
         if os.path.basename(rel).startswith(跳过头字母) or rel in 跳过文件:
+            return False
+        if rel not in 根白名单:
+            return False
+        if os.path.splitext(rel)[1].lower() in 根跳过后缀:
             return False
     if os.path.splitext(rel)[1].lower() in 跳过后缀 and rel not in 保留:
         return False
@@ -72,6 +88,8 @@ def 该收(rel, 保留, 免安装=False):
 
 
 def 源码清单(根, 免安装=False):
+    global 包名
+    包名 = "幼雅-" + 版本号(根)      # 目录名跟着 zwyy/__init__.py 走，不留旧版本号
     保留 = 最新vsix(根)
     for dp, dn, fn in os.walk(根):
         dn[:] = [d for d in dn if d not in 跳过目录]
@@ -83,7 +101,6 @@ def 源码清单(根, 免安装=False):
 
 
 def 写源码包(根, 输出目录, 名):
-    包名 = "幼雅-" + 名
     if os.name == "nt":
         路径 = os.path.join(输出目录, "youya-%s.zip" % 名)
         n = 0
@@ -225,7 +242,7 @@ def 便携解释器(目标, 源):
 
 
 def 写免安装包(根, 输出目录, python源):
-    暂存 = os.path.join(输出目录, "暂存", "幼雅-" + 版本号(根))
+    暂存 = os.path.join(输出目录, "暂存", 包名)
     if os.path.exists(os.path.dirname(暂存)):
         shutil.rmtree(os.path.dirname(暂存), ignore_errors=True)
     n = 0

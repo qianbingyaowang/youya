@@ -427,7 +427,16 @@ class 解释器:
             return
 
         if 种 == "赋值标注":
-            v = self.求值(s.值, 环境_)
+            类型 = getattr(s, "类型", "") or ""
+            v = (self._默认值(类型)
+                 if s.值 is None else self.求值(s.值, 环境_))
+            if (类型.startswith("数组<") or 类型.startswith("数组〈")) \
+                    and isinstance(v, list):
+                # `数组<整数, 5> 表 = [1, 2, 3]`：不够的格子按零值补齐，
+                # 免得同一个数组在解释器里 3 长、在原生里 5 长。
+                零 = self._默认值(类型)
+                if len(v) < len(零):
+                    v = list(v) + 零[len(v):]
             环境_.赋值(s.名, v)
             return
 
@@ -471,6 +480,10 @@ class 解释器:
             # 文件级承诺，只在语法层起作用；跑到这里什么都不用做
             return
 
+        if 种 == "构建工程":
+            # 文件级口径：管的是编译目标（类型要严、禁 py 块），运行行为不变
+            return
+
         if 种 == "特殊声明":
             # 只是把报错口径切成「教小孩」，运行行为一点不变
             return
@@ -511,7 +524,9 @@ class 解释器:
                 "只想马上看效果就改用幼雅写法或 `py` 块")
             return
 
-        if 种 == "遍历":
+        if 种 in ("遍历", "并行遍历"):
+            # `并行 遍历` 在解释器里按普通遍历顺序跑一遍：
+            # 结果必须和原生多核版一致，所以不能改语义（累加顺序都不动）。
             序列 = self.求值(s.可迭代, 环境_)
             项列表 = self._可遍历(序列, s)
             for 项 in 项列表:
@@ -637,6 +652,11 @@ class 解释器:
                 self.执行块(s.体, 环境_)
             finally:
                 self._关闭(资源, s)
+            return
+
+        if 种 == "汇编块":
+            # 内联汇编只对原生版有意义（原样塞进 C，交给 gcc 汇编器）。
+            # 解释器里没有 CPU 寄存器这回事，直接跳过——同一份程序两边都能跑。
             return
 
         self.运行错(f"未知语句类型 {种}", s)
@@ -787,6 +807,34 @@ class 解释器:
                         f"字典/文本；这样 `遍历 {值.类.名} 中 x` 就能用")
         self.运行错(f"「{类型名(值)}」不能用来遍历", 节点,
                     "能遍历的：列表、元组、文本、字典（遍历键）、集合")
+
+    def _默认值(self, 类型名):
+        """没写初值时按类型给零值。数组就是定长、全零。"""
+        名 = (类型名 or "").strip()
+        if 名.startswith("数组<") or 名.startswith("数组〈"):
+            内 = 名[3:-1]
+            段 = 内.split("，") if "，" in 内 else 内.split(",")
+            try:
+                长 = int(段[1].strip()) if len(段) == 2 else 0
+            except ValueError:
+                长 = 0
+            元素 = 段[0] if 段 else "整数"
+            return [self._默认值(元素)] * 长 if 长 > 0 else []
+        if 名.startswith("列表<") or 名.startswith("列表〈"):
+            return []
+        if 名.startswith("字典<") or 名.startswith("字典〈"):
+            return {}
+        if 名.startswith("集合<") or 名.startswith("集合〈"):
+            return set()
+        if 名.startswith("元组"):
+            return ()
+        if 名.startswith("小数"):
+            return 0.0
+        if 名.startswith("文本"):
+            return ""
+        if 名.startswith("布尔"):
+            return False
+        return 0
 
     def _赋值(self, s, 环境_):
         目标 = s.目标
@@ -1429,6 +1477,18 @@ class 解释器:
                 return 表[名]
             self.运行错(f"错误对象没有成员 `{名}`", 节点,
                         "可用：描述 / 类型名 / 位置 / 原因")
+
+        # 普通 Python 对象（请求、监听、连接、图像…）自己带的属性与方法：
+        # 直接取出来用，别一刀切报「没有成员」。
+        if not isinstance(对象, (list, dict, tuple, str, set, bytes)):
+            属 = getattr(对象, 名, None)
+            if 属 is not None:
+                if isinstance(属, 内置函数):
+                    return 属
+                if callable(属):
+                    return 内置函数(
+                        名, lambda I, 参, 标, n, 属=属: 属(*参), 是方法=True)
+                return 属
 
         f = self._查集合方法(对象, 名)
         if f is not None:

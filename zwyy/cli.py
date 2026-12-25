@@ -375,6 +375,23 @@ def 命令运行(路径, 参数=None):
         return 2
 
 
+def _打印优化报告(路径, 强制=False):
+    """`构建工程` 下把「哪里会退化成动态」列出来：这份报告就是提速的清单。"""
+    from .类型检查 import 上次性能提示
+    from .错误 import 构建工程模式
+    if not (构建工程模式 or 强制) or not 上次性能提示:
+        return
+    sys.stderr.write(
+        f"优化报告 · {路径}：有 {len(上次性能提示)} 处类型没定下来，"
+        "编译时会退化（能跑，但拿不到最快）\n")
+    for 名, 行, 型 in 上次性能提示[:20]:
+        sys.stderr.write(f"  第 {行} 行  `{名}` 是「{型}」\n")
+    if len(上次性能提示) > 20:
+        sys.stderr.write(f"  …… 还有 {len(上次性能提示) - 20} 处\n")
+    sys.stderr.write(
+        "  改法：给它写类型（`名：整数64 = …`），或者让它的来源类型明确。\n\n")
+
+
 def 命令检查(路径, 输出json=False):
     from .语法 import 解析
     设置语言头(f"幼雅 {版本}")
@@ -410,6 +427,7 @@ def 命令检查(路径, 输出json=False):
     print(f"✓ {路径} 语法与类型都通过")
     if 提示:
         print(f"  有 {len(提示)} 条提示，建议看一下")
+    _打印优化报告(路径)
     return 0
 
 
@@ -436,6 +454,8 @@ def 命令构建(路径, 参数=None):
         sys.stderr.write("\nC 后端只接受类型全部确定的程序，先把上面这些改掉。\n")
         return 1
 
+    _打印优化报告(路径, 强制=bool(getattr(树, "构建工程", False)))
+
     输出 = None
     if "--输出" in 参数:
         i = 参数.index("--输出")
@@ -445,7 +465,10 @@ def 命令构建(路径, 参数=None):
     try:
         exe, c路径, 编译器 = 构建(树, 路径, 源码, 输出,
                                     允许溢出=("--允许溢出" in 参数),
-                                    调试=("--调试" in 参数 or "-g" in 参数))
+                                    调试=("--调试" in 参数 or "-g" in 参数),
+                                    激进=("--激进" in 参数),
+                                    严格限制=("--严格限制" in 参数),
+                                    留汇编=("--汇编" in 参数))
     except 后端不支持 as e:
         _报错(e)
         return 1
@@ -453,7 +476,9 @@ def 命令构建(路径, 参数=None):
         除路径 = os.path.relpath(c路径)
     except ValueError:          # C 文件与当前目录不在同一个盘（例如 --输出 指到 C 盘）
         除路径 = c路径
-    print(f"✓ 编译完成 · {编译器} -O2")
+    档 = ("-O3 -march=native -flto" if "--激进" in 参数
+          else ("-O3 构建工程" if getattr(树, "构建工程", False) else "-O2"))
+    print(f"✓ 编译完成 · {编译器} {档}")
     print(f"  C 源码  {除路径}")
     print(f"  可执行  {exe}")
     if "--运行" in 参数 or "--跑" in 参数:

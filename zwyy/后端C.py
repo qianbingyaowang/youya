@@ -20,6 +20,7 @@ import sys
 
 from . import 运行时C as _运行时
 from .图像C import 图像C
+from .网络C import 网络C
 
 运行时C = _运行时.运行时C
 
@@ -62,13 +63,31 @@ def 找编译器():
 
 基础C型 = {
     "整数": "int64_t",
+    "整数32": "int32_t",
+    "整数64": "int64_t",
+    "无符号32": "uint32_t",
+    "无符号64": "uint64_t",
     "小数": "double",
+    "小数32": "float",
+    "小数64": "double",
     "文本": "const char *",
     "布尔": "int",
     "空": "void",
 }
 
-基础默认 = {"整数": "0", "小数": "0.0", "文本": '""', "布尔": "0"}
+基础默认 = {"整数": "0", "小数": "0.0", "文本": '""', "布尔": "0",
+        "整数32": "0", "整数64": "0", "无符号32": "0", "无符号64": "0",
+        "小数32": "0.0f", "小数64": "0.0",
+        "任意": "(zy_值){0}"}
+
+_数值型 = {"整数", "小数", "整数32", "整数64", "无符号32", "无符号64",
+       "小数32", "小数64"}
+
+
+def _是数值(型):
+    if 型 in _数值型:
+        return True
+    return bool(型) and "(" in 型 and 型.endswith(")") and "~" in 型
 
 值包 = {
     "整数": "zy_值整({})",
@@ -201,8 +220,12 @@ class 生成器:
         self.源码 = 源码
 
         self.编号 = 0
-        self.变量 = {}        # 幼雅名 -> [C名, 类型]
+        self.变量 = {}        # 幼雅名 -> [C名, 类型, 限制词集]
         self.全局 = {}
+        self.非零码 = set()   # 标了 `非零` 的 C 名：做除数时免零检查
+        self.偶码 = set()     # 标了 `偶` 的 C 名：*2 / /2 / %2 可以走移位与位与
+        self.奇码 = set()     # 标了 `奇` 的 C 名
+        self.值域码 = {}      # C 名 -> (下, 上)：`--严格限制` 时每次赋值都查
         self.函数 = {}        # 名 -> (C名, 返回型, [(参数名, 型)])
         self.类 = {}          # 名 -> 字典
         self.协议 = {}        # 名 -> {"方法": {名: (返回, [(参数名, 型)])}}
@@ -228,6 +251,9 @@ class 生成器:
         self.缩进 = 1
         self.行号模式 = False
         self.用图像 = False     # 用到 `图像` 才把 C 版实现和 -lz 拼上去
+        self.用网络 = False     # 用到 `服务.开服务` 才把 TCP/HTTP 服务端拼上去
+        self.用线程 = False     # 用到 `并行 遍历` 才加 -pthread
+        self.并行码 = []        # 每个 `并行 遍历` 一条分片函数，统一放在 main 之前
 
     # -------------------------------------------------- 小工具
 
@@ -284,13 +310,78 @@ class 生成器:
             return "协议:" + 文
         return 文
 
+    @staticmethod
+    def 值域(型):
+        """`整数(0~18)` → (0, 18)；不是值域类型返回 None。"""
+        if not 型 or "(" not in 型 or not 型.endswith(")") or "~" not in 型:
+            return None
+        try:
+            内 = 型[型.index("(") + 1:-1]
+            下, 上 = 内.split("~")
+            return int(下), int(上)
+        except (ValueError, IndexError):
+            return None
+
+    def 窄型(self, 型):
+        """按值域挑最省的存储宽度——数组/结构体里这是实打实的内存压缩。"""
+        域 = self.值域(型)
+        if 域 is None:
+            return None
+        下, 上 = 域
+        if 下 >= 0:
+            if 上 <= 255:
+                return "uint8_t"
+            if 上 <= 65535:
+                return "uint16_t"
+            if 上 <= 4294967295:
+                return "uint32_t"
+            return "uint64_t"
+        if 下 >= -128 and 上 <= 127:
+            return "int8_t"
+        if 下 >= -32768 and 上 <= 32767:
+            return "int16_t"
+        if 下 >= -2147483648 and 上 <= 2147483647:
+            return "int32_t"
+        return "int64_t"
+
+    def 是整列(self, 型):
+        """「整列」是 `列表<整数>` 的紧凑实现，只在构建工程里、且只由
+        显式标注（`甲：列表<整数> = []`）得到。
+
+        为什么不把任何推出来的 `列表<整数>` 都换成它：`字典.值()`、`映射()`
+        这些内置返回的本来就是普通列表，类型名一样但实现不一样。用独立的
+        内部类型名区分，才不会张冠李戴。"""
+        return 型 == "整列"
+
+    def 构建中(self):
+        return bool(getattr(getattr(self, "树", None), "构建工程", False))
+
     def C型(self, 型):
+        窄 = self.窄型(型)
+        if 窄 is not None:
+            return 窄
+        if 型 and 型.startswith("数组<"):
+            内 = 型[3:-1]
+            段 = 内.split("，") if "，" in 内 else 内.split(",")
+            return self.C型(段[0].strip()) + " *"
         if 型 == "任意":
             return "zy_值"
         if 型 == "错误":
             return "zy_错 *"
+        if 型 == "锁":
+            return "zy_锁 *"
+        if 型 == "服务端":
+            return "zy_网服 *"
+        if 型 == "请求":
+            return "zy_网请 *"
+        # 构建工程里 `整数` 就是「我保证只放整数」的承诺：直接落成裸 C 类型，
+        # 变量、参数、返回值全都不再经过 zy_值 装箱。这是追平 C 的第二步。
+        if self.构建中() and 型 in ("整数", "小数", "布尔"):
+            return {"整数": "int64_t", "小数": "double", "布尔": "int"}[型]
         if 型 in 基础C型:
             return 基础C型[型]
+        if 型 == "整列":
+            return "zy_整列 *"
         if 型 == "列表" or (型 or "").startswith("列表<"):
             return "zy_列表 *"
         if 型 == "字典" or (型 or "").startswith("字典<"):
@@ -355,6 +446,10 @@ class 生成器:
             基 = self.式型(n.对象)
             if 基 == "文本":
                 return "文本"
+            if 基.startswith("数组<"):
+                内 = 基[3:-1]
+                段 = 内.split("，") if "，" in 内 else 内.split(",")
+                return 段[0].strip()
             if 基.startswith("列表<"):
                 return 元素型(基)
             if 基.startswith("字典<"):
@@ -450,20 +545,75 @@ class 生成器:
 
     # -------------------------------------------------- 变量
 
-    def 声明(self, 名, 型, 全局=False, 输出=None):
+    @staticmethod
+    def 拆数组(型):
+        """`数组<整数(0~18)，1000>` → ('整数(0~18)', 1000)；不是数组返回 None。"""
+        if not 型 or not 型.startswith("数组<") or not 型.endswith(">"):
+            return None
+        内 = 型[3:-1]
+        段 = 内.split("，") if "，" in 内 else 内.split(",")
+        if len(段) != 2:
+            return None
+        try:
+            长 = int(段[1].strip())
+        except ValueError:
+            return None
+        if 长 <= 0:
+            return None
+        return 段[0].strip(), 长
+
+    def 声明(self, 名, 型, 全局=False, 输出=None, 限制=None):
         已有 = self.变量.get(名) or self.全局.get(名)
         if 已有:
             return 已有[0]
         C名 = self.新号()
         C型 = self.C型(型)
+        属性 = ""
+        if 限制:
+            词表 = {词 for 词, _ in 限制}
+            参表 = {词: 参 for 词, 参 in 限制}
+            # `非负` / `正` / `值域(a,b)`：值一定不为负，那就用无符号算。
+            # 无符号除法/取模比有符号便宜，比较也少一条符号判断。
+            if 词表 & {"非负", "正", "值域", "无符号"}:
+                C型 = {"int64_t": "uint64_t", "int32_t": "uint32_t",
+                       "int16_t": "uint16_t", "int8_t": "uint8_t"}.get(C型, C型)
+            if "紧凑" in 词表 and C型 == "int64_t":
+                C型 = "int32_t"      # 没写区间也想省一半缓存行
+            elif "紧凑" in 词表 and C型 == "uint64_t":
+                C型 = "uint32_t"
+            if "对齐" in 词表:
+                n = (参表.get("对齐") or [16])[0]
+                属性 = f" __attribute__((aligned({n})))"
+        词表 = {词 for 词, _ in (限制 or [])}
+        if "不重叠" in 词表 and C型.endswith("*"):
+            C型 = C型[:-1] + " *restrict"      # 让 gcc 敢向量化这块内存
+        声明文本 = f"{C型} {C名}{属性}"
+        if "非零" in 词表:
+            self.非零码.add(C名)
+        if "偶" in 词表:
+            self.偶码.add(C名)
+        if "奇" in 词表:
+            self.奇码.add(C名)
+        if "不越界" not in 词表:
+            if "值域" in 词表:
+                下, 上 = (参表.get("值域") or [0, 0])[:2]
+                self.值域码[C名] = (下, 上)
+            elif "非负" in 词表:
+                self.值域码[C名] = (0, 9223372036854775807)
+            elif "正" in 词表:
+                self.值域码[C名] = (1, 9223372036854775807)
         if 全局:
             self.全局[名] = [C名, 型]
-            self.前置.append(f"static {C型} {C名};   /* {名} */")
-            self.根注册.append(f"    zy_根(&{C名}, sizeof {C名});")
+            self.前置.append(f"static {声明文本};   /* {名} */")
+            # 扫描根是为了找「全局变量里还refer着哪些堆对象」。
+            # 整数/小数/布尔 这类纯数值不可能是堆指针，注册它们只会让地址逃逸，
+            # 挡住 gcc 的寄存器化和向量化（实测普通遍历求和能慢 10 倍以上）。
+            if not _纯数值(型):
+                self.根注册.append(f"    zy_根(&{C名}, sizeof {C名});")
         else:
             self.变量[名] = [C名, 型]
             if 输出 is not None:
-                self.备(输出, f"{C型} {C名};   /* {名} */")
+                self.备(输出, f"{声明文本};   /* {名} */")
         return C名
 
     def 找名(self, 名, n=None):
@@ -520,13 +670,33 @@ class 生成器:
         for n in 语句们:
             if n.种类 == "定义":
                 self._收函数(n)
+        待声明 = []
         for n in 语句们:
-            if n.种类 == "赋值":
-                目标 = n.目标
-                if 目标.种类 == "标识符":
-                    self.声明(目标.名, self.式型(n.值), 全局=True)
+            # `a += 100` 这类复合赋值依赖已有变量，不能当成「首次声明」，
+            # 否则它会把带限制词的那条真声明抢先占掉（值域/偶奇就丢了）。
+            if (n.种类 == "赋值" and n.目标.种类 == "标识符"
+                    and (getattr(n, "运算符", "=") or "=") in ("=", "＝", "")):
+                待声明.append((n.目标.名, n.值, None))
             elif n.种类 == "常量定义":
-                self.声明(n.名, self.注解(n.类型) or self.式型(n.值), 全局=True)
+                待声明.append((n.名, n.值, self.注解(n.类型)))
+        # 顶层变量的类型可能是 `倒 = 反转(数)` 这种「要靠别的变量推」的写法，
+        # 而那个变量未必排在前面。所以反复扫，能推的先推，推不动的下一轮再推，
+        # 实在推不出（比如依赖函数返回值细节）最后才退成「任意」。
+        进展 = True
+        while 待声明 and 进展:
+            进展 = False
+            留 = []
+            for 名, 值, 标注 in 待声明:
+                try:
+                    型 = 标注 or self.式型(值)
+                except 后端不支持:
+                    留.append((名, 值, 标注))
+                    continue
+                self.声明(名, 型, 全局=True)
+                进展 = True
+            待声明 = 留
+        for 名, 值, 标注 in 待声明:
+            self.声明(名, 标注 or "任意", 全局=True)
 
         for n in 语句们:          # c 块的桥指令先登记，主体里就能调 C 函数
             if n.种类 == "c块":
@@ -537,7 +707,7 @@ class 生成器:
         待 = [n for n in 语句们
               if n.种类 not in ("类", "定义", "协议", "导出", "导入",
                               "从导入", "枚举", "c块")]
-        self._预声明(待, 主体)
+        self._预声明(待, 主体, 顶层=True)
         for n in 待:
             主体.extend(self.语句(n, 顶层=True))
 
@@ -551,17 +721,22 @@ class 生成器:
         self._生成类()
 
         原型 = []
-        for C名, 返回, 参数表, _ in self.函数.values():
+        for C名, 返回, 参数表, 节 in self.函数.values():
             参型 = ", ".join(self.C型(型) for _, 型 in 参数表) or "void"
-            原型.append(f"static {self.C型(返回)} {C名}({参型});")
+            属性 = self._函数属性(getattr(节, "函数限制", None))
+            原型.append(f"static{属性} {self.C型(返回)} {C名}({参型});")
 
         出 = [运行时C, ""]
         出.append(辅助C)
         出.append(闭包辅助C)
         if self.用图像:
             出.append(图像C)
+        if self.用网络:
+            出.append(网络C)
         出.extend(self._类前置())   # 结构体要先有，实例类型的全局变量才声明得出
         出.extend(self.前置)        # 全局变量先落地，`导入幼雅` 才 #define 得到
+        if self.用线程:
+            出.extend(self.并行码)   # 分片函数要看得见上面那些全局变量
         出.extend(self.C导入)
         出.extend(self.C码)
         出.extend(原型)
@@ -582,8 +757,12 @@ class 生成器:
         出.append("#ifdef _WIN32")
         出.append("    SetConsoleOutputCP(65001);")
         出.append("#endif")
+        出.append("    /* 行缓冲：服务端/长跑程序被重定向到日志时也照样一行行落盘，")
+        出.append("       不会攒到退出才写出来 */")
+        出.append("    setvbuf(stdout, NULL, _IOLBF, 8192);")
         出.append("    zy_参数存(argc, argv);")
         出.append("    zy_文件 = " + C串(os.path.basename(self.文件) if self.文件 else "?") + ";")
+        出.append("    zy_打印备();   /* 并行块里几条线程一起 `显示` 时靠它守整行 */")
         出.append("    zy_随机种();")
         出.append("    zy_初始化((char *)&argc);")
         出.extend(self.根注册)
@@ -596,24 +775,59 @@ class 生成器:
 
     # -------------------------------------------------- 函数
 
+    @staticmethod
+    def _有返回值(节点们):
+        """函数体里有没有「返回 值」——决定不写返回类型时退回 任意 还是 空。"""
+        for 节 in 节点们:
+            if isinstance(节, (list, tuple)):
+                if 生成器._有返回值(节):
+                    return True
+                continue
+            if getattr(节, "种类", None) == "返回" and \
+                    getattr(节, "值", None) is not None:
+                return True
+            for 值 in vars(节).values():
+                if isinstance(值, (list, tuple)) and \
+                        生成器._有返回值(值):
+                    return True
+        return False
+
     def _收函数(self, n):
         参数表 = []
         for 参 in n.参数:
-            型 = self.注解(参.get("类型"))
-            if 型 is None:
-                raise 后端不支持(
-                    f"函数 `{n.名}` 的参数 `{参['名']}` 要写类型：`{参['名']}：整数`")
+            # 不写类型的参数不逼用户写：退回「任意」，照样能编，只是不快。
+            # 尊重写法比追求速度优先——想快的人自己会标上。
+            型 = self.注解(参.get("类型")) or "任意"
             参数表.append((参["名"], 型))
-        返回 = self.注解(n.返回类型) or "空"
+        返回 = self.注解(n.返回类型)
+        if 返回 is None:
+            返回 = "任意" if self._有返回值(n.体) else "空"
         C名 = f"zf_{n.名}"
         self.函数[n.名] = (C名, 返回, 参数表, n)
+
+    @staticmethod
+    def _函数属性(限制词们):
+        """函数级限制词 -> C 属性串（放在 static 与返回型之间）。"""
+        属性 = []
+        for 词 in (限制词们 or []):
+            if 词 == "内联":
+                属性.append("inline __attribute__((always_inline))")
+            elif 词 == "热":
+                属性.append("__attribute__((hot))")
+            elif 词 == "冷":
+                属性.append("__attribute__((cold, noinline))")
+            elif 词 == "纯":
+                属性.append("__attribute__((pure))")
+        return (" " + " ".join(属性)) if 属性 else ""
 
     def _生成函数(self, n):
         C名, 返回, 参数表, _ = self.函数[n.名]
         参码 = []
         for 名, 型 in 参数表:
             参码.append(f"{self.C型(型)} {self.新号()}")
-        签名 = f"static {self.C型(返回)} {C名}({', '.join(参码) if 参码 else 'void'})"
+        属性 = self._函数属性(getattr(n, "函数限制", None))
+        签名 = (f"static{属性} {self.C型(返回)} {C名}"
+                f"({', '.join(参码) if 参码 else 'void'})")
         体 = []
         旧变, 旧返, 旧缩 = dict(self.变量), self.返回型, self.缩进
         旧槽, 旧界 = list(self.收尾栈), list(self.循环界)
@@ -629,8 +843,11 @@ class 生成器:
         行 = list(声明行)
         for s in n.体:
             行.extend(self.语句(s))
-        行.insert(0, "    " + f"zy_入栈({C串(n.名)});")
-        行.append("    zy_出栈();")
+        if not self.构建中():
+            # 栈追踪是为了普通模式出错时能报「在哪个函数里」；
+            # 构建工程要的是速度，每次调用两次函数 + 一次字符串比较免掉。
+            行.insert(0, "    " + f"zy_入栈({C串(n.名)});")
+            行.append("    zy_出栈();")
         if 返回 != "空":
             行.append("    " + f"return {基础默认.get(返回, '0')};")
         体 = 行
@@ -641,24 +858,34 @@ class 生成器:
         self.函数码.append("}")
         self.函数码.append("")
 
-    def _预声明(self, 语句们, 行):
+    def _预声明(self, 语句们, 行, 顶层=False):
         """把块内的局部变量集中声明在块入口。"""
         for s in 语句们:
-            self._预声明一(s, 行)
+            self._预声明一(s, 行, 顶层)
 
-    def _预声明一(self, s, 行):
+    def _预声明一(self, s, 行, 顶层=False):
         种 = s.种类
         if 种 == "赋值" and s.目标.种类 == "标识符":
             if s.运算符 == "=":
-                self.声明(s.目标.名, self.式型(s.值), 输出=行)
+                self.声明(s.目标.名, self.式型(s.值), 输出=行, 全局=顶层)
         elif 种 == "赋值标注":
-            self.声明(s.名, self.注解(s.类型), 输出=行)
+            型 = self.注解(s.类型)
+            if (self.构建中()
+                    and 型.replace(" ", "") in ("列表<整数>", "列表〈整数〉")
+                    and getattr(s.值, "种类", None) == "列表"
+                    and not s.值.元素):
+                型 = "整列"      # 只有「标注 列表<整数> + 空列表」才换连续存储
+            self.声明(s.名, 型, 输出=行, 全局=顶层,
+                      限制=getattr(s, "限制", None))
         elif 种 == "常量定义":
-            self.声明(s.名, self.注解(s.类型) or self.式型(s.值), 输出=行)
+            self.声明(s.名, self.注解(s.类型) or self.式型(s.值), 输出=行,
+                      全局=顶层)
         elif 种 == "解构赋值":
-            for 目标 in s.目标:
+            元们 = self.元组元素型(self.式型(s.值))
+            for i, 目标 in enumerate(s.目标):
                 if 目标.种类 == "标识符":
-                    self.声明(目标.名, "整数", 输出=行)
+                    型 = 元们[i] if i < len(元们) else "任意"
+                    self.声明(目标.名, 型, 输出=行)
         elif 种 == "如果":
             for _, 体 in s.分支:
                 self._预声明(体, 行)
@@ -681,6 +908,10 @@ class 生成器:
                         f"类 `{被遍历[3:]}` 没有 `每个()` 方法，"
                         "C 后端不会遍历它")
                 元素 = 元素型(方法[0])
+            elif 被遍历 == "整列":
+                元素 = "整数"
+            elif 被遍历.startswith("数组<"):
+                元素 = self.拆数组(被遍历)[0]
             elif 被遍历.startswith("字典"):
                 内 = (被遍历[3:-1] if 被遍历.startswith("字典<")
                       else "").replace(",", "，")
@@ -722,9 +953,24 @@ class 生成器:
         # 违规的 `声明 py` / `声明 c` 在语法层就被拦下了。
         return []
 
+    def _句_构建工程(self, s, 顶层=False):
+        # `构建工程` 只管怎么查、怎么编，本身不产 C 代码。
+        return []
+
     def _句_特殊声明(self, s, 顶层=False):
         # `特殊声明 幼儿` 只改报错口径，不产 C 代码。
         return []
+
+    def _句_汇编块(self, s, 顶层=False):
+        # 原样内联：用户自己负责寄存器与内存副作用，
+        # 这里只保证「汇编片段和幼雅代码待在同一个函数里」，不替人做寄存器分配。
+        行们 = (s.源 or "").splitlines()
+        文 = "\n" + "\n".join("    " + 行 for 行 in 行们) + "\n"
+        # 变成 C 字符串字面量：反斜杠、引号、换行都要转义
+        转义 = (文.replace("\\", "\\\\")
+                    .replace('"', '\\"')
+                    .replace("\n", "\\n"))
+        return [f'    __asm__ __volatile__("{转义}");']
 
     def _句_py块(self, s, 顶层=False):
         raise 后端不支持(
@@ -864,12 +1110,12 @@ class 生成器:
     def _句_显示(self, s, 顶层=False):
         出 = []
         if s.值 is None:
-            出.append("    printf(\"%s\\n\", \"\");")
+            出.append("    zy_打印行(\"\");")
             return 出
         代码, 型 = self.式(s.值)
         值 = self.到值(代码, 型)
         出.append("    { const char *zy_t = zy_值显文(" + 值 + ");")
-        出.append("      printf(\"%s\\n\", zy_t); free((void *)zy_t); }")
+        出.append("      zy_打印行(zy_t); free((void *)zy_t); }")
         return 出
 
     def _句_产出(self, s, 顶层=False):
@@ -901,6 +1147,13 @@ class 生成器:
         代码, _ = self.式(s.值)
         return ["    (void)(" + 代码 + ");"]
 
+    def _界守(self, C名, 名):
+        """`--严格限制` 下的值域守护行（普通构建里是空 inline，零开销）。"""
+        域 = self.值域码.get(C名)
+        if not 域:
+            return []
+        return [f"    zy_界((int64_t)({C名}), {域[0]}LL, {域[1]}LL, {C串(名)});"]
+
     def _句_赋值(self, s, 顶层=False):
         if getattr(s.值, "种类", None) == "匿名函数":
             raise 后端不支持(
@@ -918,10 +1171,17 @@ class 生成器:
             if 左型 == "任意":
                 return [f"    {C名} = {self.到值(代码, 型)};"]
             右 = self.到型(代码, 型, 左型)
-            return [f"    {C名} = {右};"]
+            return [f"    {C名} = {右};"] + self._界守(C名, 目标.名)
         if 目标.种类 == "取索引":
             对象, 对象型 = self.式(目标.对象)
             索引, _ = self.式(目标.索引)
+            if 对象型.startswith("数组<"):
+                元素, _长 = self.拆数组(对象型)
+                右 = self.到型(代码, 型, 元素)
+                return [f"    ({对象})[{索引}] = {右};"]
+            if self.是整列(对象型):
+                return [f"    zy_整列设({对象}, {索引}, "
+                        f"{self.到型(代码, 型, '整数')});"]
             if 对象型.startswith("列表"):
                 return [f"    zy_列表设({对象}, {索引}, {self.到值(代码, 型)});"]
             if 对象型.startswith("字典"):
@@ -947,6 +1207,49 @@ class 生成器:
 
     def _句_赋值标注(self, s, 顶层=False):
         型 = self.注解(s.类型)
+        空整数列表 = (self.构建中()
+                      and 型.replace(" ", "") in ("列表<整数>", "列表〈整数〉")
+                      and getattr(s.值, "种类", None) == "列表"
+                      and not s.值.元素)
+        if 空整数列表:
+            型 = "整列"          # 只有这种写法才换成连续 int64 存储
+        数组 = self.拆数组(型)
+        初值 = []
+        if 数组 is not None and getattr(s, "值", None) is not None:
+            if (getattr(s.值, "种类", None) != "列表"
+                    or any(getattr(x, "种类", None) not in ("常量", "数字")
+                           for x in s.值.元素)):
+                raise 后端不支持(
+                    "定长数组的初值只能是「一串数字字面量」，"
+                    "例如 `数组<整数, 8> 表 = [1, 2, 3]`；"
+                    "其他写法先声明成零值再用 `表[0] = …` 填")
+            元素0, 长 = 数组
+            初值 = list(s.值.元素)
+            if len(初值) > 长:
+                raise 后端不支持(
+                    f"初值给了 {len(初值)} 个，可数组只开 {长} 个格子")
+        if 数组 is not None:
+            C名 = (self.声明(s.名, 型, 全局=True) if 顶层
+                   else self.找名(s.名)[0])
+            元素, 长 = 数组
+            元素C = self.C型(元素)
+            出 = [f"    {C名} = ({元素C} *)zy_分配(sizeof({元素C}) * {长});",
+                  f"    memset({C名}, 0, sizeof({元素C}) * {长});"]
+            for k, 字 in enumerate(初值):
+                码, _型 = self.式(字)
+                出.append(f"    {C名}[{k}] = {self.到型(码, 元素, 元素)};")
+            return 出
+        if getattr(s, "值", None) is None:
+            if 顶层:
+                C名 = self.声明(s.名, 型, 全局=True)
+            else:
+                C名 = self.找名(s.名)[0]
+            return []               # 标量零值：C 的静态/局部变量本来就是 0
+        if (self.是整列(型) and getattr(s.值, "种类", None) == "列表"
+                and not s.值.元素):
+            C名 = (self.声明(s.名, 型, 全局=True) if 顶层
+                   else self.找名(s.名)[0])
+            return [f"    {C名} = zy_整列新();"]
         代码, 值型 = self.式(s.值)
         if 顶层:
             C名 = self.声明(s.名, 型, 全局=True)
@@ -954,12 +1257,13 @@ class 生成器:
             C名 = self.找名(s.名)[0]
         左型 = (self.全局.get(s.名) or self.变量.get(s.名))[1]
         右 = self.到型(代码, 值型, 左型)
-        return [f"    {C名} = {右};"]
+        return [f"    {C名} = {右};"] + self._界守(C名, s.名)
 
     def _句_自增(self, s, 顶层=False):
         if s.目标.种类 == "标识符":
             变 = self.找名(s.目标.名)
-            return [f"    {变[0]} += {s.增量};"]
+            return ([f"    {变[0]} += {s.增量};"]
+                    + self._界守(变[0], s.目标.名))
         if s.目标.种类 == "取成员":
             对象, 对象型 = self.式(s.目标.对象)
             if 对象型.startswith("实例:"):
@@ -976,14 +1280,36 @@ class 生成器:
                             f"{读} + {s.增量});"]
         raise 后端不支持("这种自增目标 C 后端还不支持")
 
+    @staticmethod
+    def 元组元素型(型):
+        """把 `元组<整数，文本>` 拆成 ["整数", "文本"]，拆不出就空表。"""
+        型 = (型 or "").replace("〈", "<").replace("〉", ">")
+        if "<" not in 型 or ">" not in 型:
+            return []
+        内 = 型[型.find("<") + 1: 型.rfind(">")].strip()
+        if not 内:
+            return []
+        出 = []
+        for 段 in 内.replace("，", ",").split(","):
+            段 = 段.strip()
+            if 段:
+                出.append(段)
+        return 出
+
     def _句_解构赋值(self, s, 顶层=False):
         代码, 型 = self.式(s.值)
+        元们 = self.元组元素型(型)
         出 = []
         临 = self.新号("d")
-        出.append(f"    zy_列表 *{临} = (zy_列表 *)({self.到值(代码, 型)}.l);")
+        出.append(f"    zy_元组 *{临} = (zy_元组 *)({self.到值(代码, 型)}.u);")
         for i, 目标 in enumerate(s.目标):
-            C名 = self.声明(目标.名, "任意", 全局=顶层) if 顶层 else self.找名(目标.名)[0]
-            出.append(f"    {C名} = zy_整值(zy_列表取({临}, {i}));")
+            元型 = 元们[i] if i < len(元们) else "任意"
+            if 顶层:
+                C名 = self.声明(目标.名, 元型, 全局=True)
+            else:
+                C名 = self.找名(目标.名)[0]
+            源型 = "任意"
+            出.append(f"    {C名} = {self.到型(f'({临})->a[{i}]', 源型, 元型)};")
         return 出
 
     def _句_如果(self, s, 顶层=False):
@@ -1026,7 +1352,25 @@ class 生成器:
         变 = self.找名(s.变量)
         临 = self.新号("i")
         列表临 = self.新号("l")
-        if 对象型 in ("列表",) or 对象型.startswith("列表<"):
+        if 对象型.startswith("数组<"):
+            # 定长数组：直接按下标走，连长度都不用算
+            元素型, 长 = self.拆数组(对象型)
+            元素C = self.C型(元素型)
+            出.append(f"    for (int64_t {临} = 0; {临} < {长}LL; {临}++) {{")
+            self.缩进 += 1
+            出.append("    " + f"{变[0]} = "
+                       + self.到型(f"({对象})[{临}]", 元素型, 变[1]) + ";")
+            self.循环界.append(len(self.收尾栈))
+            try:
+                出.extend(self.结构块(s.体))
+            finally:
+                self.循环界.pop()
+            self.缩进 -= 1
+            出.append("    }")
+            return 出
+        if 对象型 == "整列":
+            出.append(f"    zy_整列 *{列表临} = {对象};")
+        elif 对象型 in ("列表",) or 对象型.startswith("列表<"):
             出.append(f"    zy_列表 *{列表临} = {对象};")
         elif 对象型 == "字典" or 对象型.startswith("字典<"):
             出.append(f"    zy_列表 *{列表临} = zy_字典键({对象});")
@@ -1068,8 +1412,12 @@ class 生成器:
             raise 后端不支持(f"C 后端不会遍历「{对象型}」")
         出.append(f"    for (int64_t {临} = 0; {临} < {列表临}->n; {临}++) {{")
         self.缩进 += 1
-        元素 = f"zy_列表取({列表临}, {临})"
-        出.append("    " + f"{变[0]} = {self.取值到型(元素, 变[1])};")
+        if 对象型 == "整列":
+            元素 = f"{列表临}->a[{临}]"
+            出.append("    " + f"{变[0]} = {self.到型(元素, '整数', 变[1])};")
+        else:
+            元素 = f"zy_列表取({列表临}, {临})"
+            出.append("    " + f"{变[0]} = {self.取值到型(元素, 变[1])};")
         self.循环界.append(len(self.收尾栈))
         try:
             出.extend(self.结构块(s.体))
@@ -1077,6 +1425,101 @@ class 生成器:
             self.循环界.pop()
         self.缩进 -= 1
         出.append("    }")
+        return 出
+
+    def _句_并行遍历(self, s, 顶层=False):
+        """`并行 遍历 表 中 项 ：`——按核数切片，每片一条线程。
+
+        能切的是「内存里摊得平」的集合：列表（含整列）、定长数组、字典（切键）、
+        集合、文本（切字符）。块体里**只许碰全局变量和循环变量**，碰局部变量会报错
+        —— 局部变量在线程里看不到（那是另一个栈）。
+        """
+        对象, 对象型 = self.式(s.可迭代)
+        编号 = self.新号("pl")
+        列表临 = f"zy_并{编号}_a"
+        片函数 = f"zy_并{编号}_片"
+        准备 = []
+        取 = None
+
+        if 对象型.startswith("数组<"):
+            元素型, 长码 = self.拆数组(对象型)
+            变型 = 元素型
+            总长 = f"{长码}LL"
+            集合C = self.C型(元素型)
+            取 = ("到型", f"(({self.C型(元素型)} *){列表临})[i]", 元素型)
+        elif 对象型 == "整列":
+            变型 = "整数"
+            总长 = f"{列表临}->n"
+            集合C = "zy_整列"
+            取 = ("到型", f"{列表临}->a[i]", "整数")
+        elif 对象型 == "列表" or 对象型.startswith("列表<"):
+            变型 = 对象型[3:-1].strip() if 对象型.startswith("列表<") else "任意"
+            变型 = 变型 or "任意"
+            总长 = f"{列表临}->n"
+            集合C = "zy_列表"
+            取 = ("值", f"zy_列表取({列表临}, i)", 变型)
+        elif 对象型 == "字典" or 对象型.startswith("字典<"):
+            变型 = "文本"
+            总长 = f"{列表临}->n"
+            集合C = "zy_列表"
+            取 = ("值", f"zy_列表取({列表临}, i)", "文本")
+            准备 = [f"    {列表临} = zy_字典键({对象});"]
+        elif 对象型 == "集合" or 对象型.startswith("集合<"):
+            变型 = 对象型[3:-1].strip() if 对象型.startswith("集合<") else "任意"
+            变型 = 变型 or "任意"
+            总长 = f"{列表临}->n"
+            集合C = "zy_列表"
+            取 = ("值", f"zy_列表取({列表临}, i)", 变型)
+            准备 = [f"    {列表临} = zy_集合列({对象});"]
+        elif 对象型 == "文本":
+            变型 = "文本"
+            总长 = f"{列表临}->n"
+            集合C = "zy_列表"
+            取 = ("值", f"zy_列表取({列表临}, i)", "文本")
+            准备 = [f"    {列表临} = zy_文拆字({对象});"]
+        else:
+            raise 后端不支持(
+                f"`并行 遍历` 不会切「{对象型}」——能并行的是 "
+                f"列表（含整列）/ 定长数组 / 字典 / 集合 / 文本\n"
+                f"  别的（实例、模块）想并行，先摊平成列表")
+
+        变C = self.新号("x")
+        元素C = self.C型(变型)
+
+        # 生成块体：只让循环变量可见，别的局部变量一律看不见（→ 报错提示）
+        旧变 = self.变量
+        self.变量 = {s.变量: [变C, 变型]}
+        旧缩 = self.缩进
+        self.缩进 = 2
+        try:
+            体 = self.结构块(s.体)
+        finally:
+            self.变量 = 旧变
+            self.缩进 = 旧缩
+
+        方式, 元素代码, 源型 = 取
+        if 方式 == "值":
+            取值 = self.取值到型(元素代码, 变型)
+        else:
+            取值 = self.到型(元素代码, 源型, 变型)
+        函数体 = [
+            f"    {元素C} {变C};",
+            f"    for (int64_t i = 起; i < 止; i++) {{",
+            f"        {变C} = {取值};",
+        ]
+        函数体.extend(体)
+        函数体.append("    }")
+
+        self.用线程 = True
+        self.并行码.append(f"static {集合C} *{列表临} = NULL;")
+        self.并行码.append(f"static void {片函数}(int64_t 起, int64_t 止) {{")
+        self.并行码.extend(函数体)
+        self.并行码.append("}")
+
+        出 = list(准备)
+        if 方式 != "值" or not 准备:
+            出.append(f"    {列表临} = ({对象});")
+        出.append(f"    zy_并行({片函数}, (int64_t)({总长}));")
         return 出
 
     def _句_匹配(self, s, 顶层=False):
@@ -1166,6 +1609,27 @@ class 生成器:
         缓 = getattr(self, "写入缓冲", None)
         if 缓 is None:
             raise 后端不支持("`写入` 只能写在 `构建` 块里")
+        # 文本插值直接往缓冲里写，不先拼出临时串 —— 拼 20 万行的时候，
+        # 这一步就是「每行两次 malloc」和「一次都不分配」的差别。
+        if getattr(s.值, "种类", None) == "文本":
+            出 = []
+            for 片 in s.值.片段:
+                if 片[0] == "字面":
+                    字 = C串(片[1])
+                    出.append(f"    zy_缓写字(&{缓}, {字}, "
+                              f"sizeof({字}) - 1);")
+                    continue
+                码, 型 = self.式(片[1])
+                if 型 == "文本":
+                    出.append(f"    zy_缓写(&{缓}, {码});")
+                elif 型 == "整数" or self.值域(型) is not None:
+                    出.append(f"    zy_缓写整(&{缓}, "
+                              f"(int64_t)({码}));")
+                elif 型.startswith("小数"):
+                    出.append(f"    zy_缓写小(&{缓}, (double)({码}));")
+                else:
+                    出.append(f"    zy_缓写(&{缓}, {self.到文(码, 型)});")
+            return 出
         代码, 型 = self.式(s.值)
         return [f"    zy_缓写(&{缓}, {self.到文(代码, 型)});"]
 
@@ -1176,6 +1640,13 @@ class 生成器:
         return 出
 
     def _句_返回(self, s, 顶层=False):
+        if self.构建中():
+            if s.值 is None or self.返回型 == "空":
+                return self.收尾() + ["    return;"]
+            代码, 型 = self.式(s.值)
+            值 = (self.到值(代码, 型) if self.返回型 == "任意"
+                  else self.到型(代码, 型, self.返回型))
+            return self.收尾() + [f"    return {值};"]
         if s.值 is None or self.返回型 == "空":
             尾 = ["    zy_出栈();", "    return;"]
             return self.收尾() + 尾
@@ -1418,7 +1889,76 @@ class 生成器:
         右, 右型 = self.式(e.右)
         return self.二元式(e.op, 左, 左型, 右, 右型)
 
+    具体数集 = {"整数", "整数32", "整数64", "无符号32", "无符号64",
+               "小数", "小数32", "小数64"}
+
+    def 是具体数(self, 型):
+        return 型 in self.具体数集 or self.值域(型) is not None
+
+    def 数宽(self, 型):
+        码 = self.C型(型) or "int64_t"
+        return {"int8_t": 8, "uint8_t": 8, "int16_t": 16, "uint16_t": 16,
+                "int32_t": 32, "uint32_t": 32, "int64_t": 64, "uint64_t": 64,
+                "float": 32, "double": 64}.get(码, 64)
+
+    def 并数型(self, 左型, 右型):
+        """两个具体数值型算完该是什么型——取更宽的那一边。"""
+        if 左型.startswith("小数") or 右型.startswith("小数"):
+            return "小数"
+        return 左型 if self.数宽(左型) >= self.数宽(右型) else 右型
+
     def 二元式(self, 算, 左, 左型, 右, 右型):
+        # 构建工程 + 两边都是写死的数值型：直接出 C 算术，不经过「值」装箱。
+        # 这是 2× C 目标的关键一步——原来的 zy_整加/zy_值比 每次迭代要多
+        # 五六次函数调用，全套循环下来就是 3 倍差距的来头。
+        if (getattr(getattr(self, "树", None), "构建工程", False)
+                and self.是具体数(左型) and self.是具体数(右型)):
+            归 = self.并数型(左型, 右型)
+            if 算 in ("==", "=", "等于"):
+                return f"(({左}) == ({右}))", "布尔"
+            if 算 in ("!=", "≠", "不等于"):
+                return f"(({左}) != ({右}))", "布尔"
+            for 号们, 符 in ((("<", "小于"), "<"), ((">", "大于"), ">"),
+                            (("<=", "≤", "小于等于"), "<="),
+                            ((">=", "≥", "大于等于"), ">=")):
+                if 算 in 号们:
+                    return f"(({左}) {符} ({右}))", "布尔"
+            # 标了 `偶` / `奇` 的变量碰常量 2，直接走移位与位与：
+            # 省掉一次整除法（x86 上 idiv 要 20~40 个周期），%2 干脆变 0。
+            裸左 = 左.strip().strip("()")
+            裸右 = 右.strip().strip("()")
+            if not 归.startswith("小数"):
+                if 算 in ("*", "×", "乘"):
+                    if 裸右 in ("2", "2LL", "2L") and 裸左 in self.偶码 | self.奇码:
+                        return f"(({self.C型(归)})(({左}) << 1))", 归
+                if 算 in ("//", "整除") and 裸右 in ("2", "2LL", "2L") \
+                        and 裸左 in self.偶码 | self.奇码:
+                    return f"(({左}) >> 1)", 归
+                if 算 in ("%", "％", "取余") and 裸右 in ("2", "2LL", "2L"):
+                    if 裸左 in self.偶码:
+                        return "0", 归
+                    if 裸左 in self.奇码:
+                        return f"(({左}) & 1)", 归
+            for 号们, 符 in ((("+", "＋", "加"), "+"), (("-", "－", "减"), "-"),
+                            (("*", "×", "乘"), "*")):
+                if 算 in 号们:
+                    return f"(({self.C型(归)})(({左}) {符} ({右})))", 归
+            for 号们, 符 in ((("&",), "&"), (("|",), "|"),
+                            (("^",), "^"), (("<<",), "<<"), ((">>",), ">>")):
+                if 算 in 号们 and not 归.startswith("小数"):
+                    return f"(({self.C型(归)})(({左}) {符} ({右})))", 归
+            # 整除 / 取模：无符号（标了 非负 / 正 / 值域(下界>=0) 就会变无符号）
+            # 时 C 的 / % 与幼雅语义逐位一致，直接出运算符；
+            # 有符号仍然要走「商 + 余数修正」，但运行时那版已经是纯整数实现了。
+            if 算 in ("//", "整除", "%", "％", "取余") and not 归.startswith("小数"):
+                符 = "/" if 算 in ("//", "整除") else "%"
+                if 裸右 in self.非零码:
+                    # 标了 `非零`：省掉每个循环都判一次的 b == 0 分支
+                    return (f"{'zy_整qu' if 符 == '/' else 'zy_模qu'}({左}, {右})"), 归
+                C归 = self.C型(归)
+                if C归.startswith("uint") or C归.startswith("u_int"):
+                    return f"(({C归})(({左}) {符} ({右})))", 归
+                return (f"{'zy_整除' if 符 == '/' else 'zy_取模'}({左}, {右})"), 归
         if 算 in ("与", "且", "并且", "and"):
             return f"(({左}) && ({右}))", "布尔"
         if 算 in ("或", "或者", "or"):
@@ -1616,6 +2156,13 @@ class 生成器:
         if not 参:
             raise 后端不支持("`排序` 至少要一个列表")
         列码, 列型, 元 = 列表元(参[0])
+        if self.是整列(列型) and len(参) == 1:
+            return f"zy_整列后排({列码}, 0)", "整列"
+        if self.是整列(列型) and len(参) == 2 and 参[1].种类 != "匿名函数":
+            倒码, 倒型 = self.式(参[1])
+            if 倒型 != "布尔":
+                raise 后端不支持("`排序` 的第二个参数要布尔（真 升序 / 假 保持升序）")
+            return f"zy_整列后排({列码}, ({倒码}))", "整列"
         余 = list(参[1:])
         倒 = "0"
         if 余 and 余[0].种类 != "匿名函数":
@@ -1685,6 +2232,11 @@ class 生成器:
     def _式_取索引(self, e):
         对象, 对象型 = self.式(e.对象)
         索引, _ = self.式(e.索引)
+        if 对象型.startswith("数组<"):
+            元素, _长 = self.拆数组(对象型)
+            return f"({对象})[{索引}]", 元素
+        if self.是整列(对象型):
+            return f"zy_整列取({对象}, {索引})", "整数"
         if 对象型.startswith("列表"):
             元素 = 元素型(对象型)
             取 = f"zy_列表取({对象}, {索引})"
@@ -1706,6 +2258,10 @@ class 生成器:
                 if -len(元) <= 位 < len(元):
                     return self.取值到型(取, 元[位]), 元[位]
             return 取, "任意"
+        if 对象型 in ("", "任意", None):
+            # 不知道类型（JSON 解析结果、内嵌语言回传）就交给运行时按实际类型取
+            return (f"zy_值索引({self.到值(对象, 对象型)}, "
+                    f"{self.到值(索引, self.式型(e.索引))})"), "任意"
         raise 后端不支持(f"C 后端不会对「{对象型}」取索引")
 
     def _式_切片(self, e):
@@ -1948,6 +2504,85 @@ class 生成器:
             return f"zy_图放大({图(0)}, {整(1)})", "任意"
         raise 后端不支持(f"`图像` 里没有 `{成员名}`")
 
+    def 内存成员(self, 成员名, 参, e):
+        """`内存` 模块：真的 malloc / memmove，给底层开发用。
+
+            块 = 内存.分配(64)      # 地址是整数，0 表示空
+            内存.写8(块, 0, 42)
+            显示 内存.读8(块, 0)    # 42
+            内存.释放(块)
+        """
+        def 整(i=0, 默认="0"):
+            return self.到型(参[i][0], 参[i][1], "整数") if i < len(参) else 默认
+
+        if 成员名 in ("分配", "申请"):
+            return f"zy_内存分配({整(0, '64')})", "整数"
+        if 成员名 in ("释放", "免费"):
+            return f"zy_内存释放({整(0)}), zy_值整(0)", "空"
+        if 成员名 in ("读1", "读4", "读8"):
+            尾 = 成员名[-1]
+            return f"zy_内存读{尾}({整(0)}, {整(1)})", "整数"
+        if 成员名 in ("写1", "写4", "写8"):
+            尾 = 成员名[-1]
+            return (f"zy_内存写{尾}({整(0)}, {整(1)}, {整(2)}), "
+                    f"zy_值整(0)"), "空"
+        if 成员名 in ("读双", "读小数"):
+            return f"zy_内存读双({整(0)}, {整(1)})", "小数"
+        if 成员名 in ("写双", "写小数"):
+            return (f"zy_内存写双({整(0)}, {整(1)}, "
+                    f"{self.到数(参[2][0], 参[2][1])}), zy_值整(0)"), "空"
+        if 成员名 in ("复制", "拷贝"):
+            return (f"zy_内存复制({整(0)}, {整(1)}, {整(2)}), zy_值整(0)"), "空"
+        if 成员名 == "填":
+            return (f"zy_内存填({整(0)}, {整(1)}, {整(2)}), zy_值整(0)"), "空"
+        if 成员名 == "比较":
+            return f"zy_内存比较({整(0)}, {整(1)}, {整(2)})", "整数"
+        if 成员名 in ("地址差", "距离"):
+            return f"(({整(1)}) - ({整(0)}))", "整数"
+        raise 后端不支持(
+            f"`内存.{成员名}` 原生版还没有。可用：分配 释放 读1 写1 读4 写4 "
+            f"读8 写8 读双 写双 复制 填 比较 地址差")
+
+    def 服务成员(self, 成员名, 参, e):
+        """`服务` 模块在原生版的实现：内置一个 HTTP/1.1 服务端。
+
+        用法固定成「模块函数 + 请求对象方法」，因为原生版没有函数值，
+        路由用 `如果 / 再若 / 最后` 串起来，跟别的语言里写 handler 一个意思：
+
+            服 = 服务.开服务(8080)
+            循环：
+                请 = 服务.等请求(服)
+                如果 请.路径() == "/"：
+                    请.回页面("<h1>你好</h1>")
+                最后：
+                    请.回(404, "text/plain", "没有")
+        """
+        def 整(i=0, 默认="0"):
+            return self.到型(参[i][0], 参[i][1], "整数") if i < len(参) else 默认
+
+        def 文(i=0, 默认='""'):
+            return self.到文(参[i][0], 参[i][1]) if i < len(参) else 默认
+
+        self.用网络 = True
+        if 成员名 in ("开服务", "开服务器", "监听"):
+            self.用网络 = True
+            return f"zy_网开((int){整(0, '8080')})", "服务端"
+        if 成员名 in ("等请求", "接受"):
+            if not 参:
+                raise 后端不支持("`服务.等请求` 要写上服务对象：服务.等请求(服)")
+            return f"zy_网等({self.到型(参[0][0], 参[0][1], '服务端')})", "请求"
+        if 成员名 == "解码":
+            return f"zy_网解码({文(0)})", "文本"
+        if 成员名 in ("本机地址", "地址"):
+            return 'zy_网本机地址()', "文本"
+        raise 后端不支持(
+            f"`服务.{成员名}` 原生版还没有。原生版现在有：\n"
+            f"  服务.开服务(端口) → 服务端\n"
+            f"  服务.等请求(服)   → 请求\n"
+            f"  服务.解码(文本)   → 文本\n"
+            f"请求对象上可以写：路径 方法 查询 头 正文 体长 回 回文本 回页面 "
+            f"回JSON 回文件 关闭")
+
     def 模块成员(self, 模块名, 成员名, 参, e):
         """标准库成员：返回 (代码, 型)。参 是 [(代码, 型)]。"""
 
@@ -1963,8 +2598,35 @@ class 生成器:
         if 模块名 == "图像":
             return self.图像成员(成员名, 参, e)
 
-        if 模块名 in ("并发", "服务", "数据库", "声音", "智能"):
-            谁 = {"并发": "线程与锁", "服务": "TCP / HTTP 服务端",
+        if 模块名 == "服务":
+            return self.服务成员(成员名, 参, e)
+
+        if 模块名 == "内存":
+            return self.内存成员(成员名, 参, e)
+
+        if 模块名 == "并发":
+            if 成员名 == "核数":
+                return "zy_核数()", "整数"
+            if 成员名 == "新建锁":
+                self.用线程 = True
+                return "zy_锁新()", "锁"
+            if 成员名 in ("加锁", "解锁", "释放锁"):
+                self.用线程 = True
+                if 成员名 == "加锁":
+                    调 = f"zy_锁加({参[0][0]})"
+                elif 成员名 == "解锁":
+                    调 = f"zy_锁解({参[0][0]})"
+                else:
+                    调 = f"zy_锁扔({参[0][0]})"
+                return f"({调}, zy_值整(0))", "空"
+            if 成员名 == "试锁":
+                self.用线程 = True
+                return f"zy_锁试({参[0][0]})", "布尔"
+            raise 后端不支持(
+                f"`并发.{成员名}` 只能用解释器跑——原生版只有 核数 / 新建锁 / "
+                f"加锁 / 解锁 / 试锁 / 释放锁；真要并行请用 `并行 遍历`")
+        if 模块名 in ("数据库", "声音", "智能"):
+            谁 = {
                   "数据库": "SQLite 数据库",
                   "声音": "声音",
                   "智能": "联网调大模型"}[模块名]
@@ -2158,12 +2820,21 @@ class 生成器:
                 return (f'zy_值实例((void *)({代码}), '
                         f'zyc_{类["编号"]}_文({代码}))')
             return (f'zy_值实例((void *)({代码}), "{型[3:]}")')
+        if self.值域(型) is not None:
+            return 值包["整数"].format(f"((int64_t)({代码}))")
+        if 型 in ("整数32", "整数64", "无符号32", "无符号64"):
+            return 值包["整数"].format(f"((int64_t)({代码}))")
+        if 型 in ("小数32", "小数64"):
+            return 值包["小数"].format(f"((double)({代码}))")
         if 型 in 值包:
             return 值包[型].format(代码)
         if 型 == "空":
-            return "zy_值整(0)"
+            return "((zy_值){0})"
         if 型 == "错误":
-            raise 后端不支持("C 后端不把错误对象塞进值里")
+            # 错误对象要能 `显示`、能插值：转成文本值进去
+            return f"zy_值文(zy_错文({代码}))"
+        if 型 == "整列":
+            return f"zy_值列表(zy_整列出值({代码}))"
         if 型.startswith("列表"):
             return f"zy_值列表({代码})"
         if 型.startswith("字典"):
@@ -2179,6 +2850,12 @@ class 生成器:
         raise 后端不支持(f"C 后端不会把「{型}」包成值")
 
     def 取值到型(self, 取值码, 型):
+        if self.值域(型) is not None:
+            return f"(({self.C型(型)}){值取['整数'].format(取值码)})"
+        if 型 in ("整数32", "整数64", "无符号32", "无符号64"):
+            return f"(({self.C型(型)}){值取['整数'].format(取值码)})"
+        if 型 in ("小数32", "小数64"):
+            return f"(({self.C型(型)}){值取['小数'].format(取值码)})"
         if 型 in 值取:
             return 值取[型].format(取值码)
         if 型 == "任意":
@@ -2220,7 +2897,7 @@ class 生成器:
             return 代码
         if 型 == "任意":
             return self.取值到型(代码, 要)
-        if 型 in ("整数", "小数") and 要 in ("整数", "小数"):
+        if _是数值(型) and _是数值(要):
             return f"(({self.C型(要)})({代码}))"
         if 型 == "布尔" and 要 == "整数":
             return 代码
@@ -2492,6 +3169,10 @@ class 生成器:
         if 有自己:
             自己码 = f"((zyc_{i} *)(自己))"
             self.变量["自身"] = [自己码, "实例:" + 类["名"]]
+            # 裸名字段：方法体里 `余额 = 值` 必须写到实例上，
+            # 不能当成新的局部变量（以前属性 setter 就是这样丢写的）
+            for 字段名, 字段型 in 类["字段"].items():
+                self.变量[字段名] = [f"{自己码}->f{类['序'][字段名]}", 字段型]
         for (参名, 型), C参 in zip(参数表, 参码):
             self.变量[参名] = [C参.split()[-1], 型]
         try:
@@ -2674,6 +3355,9 @@ def _没这个内置函数(名):
 
 内置返回型表 = {
     "长度": "整数",
+    "并行求和": "整数", "并行最大": "整数", "并行最小": "整数",
+    "周期计数": "整数", "CPU周期": "整数",
+    "厂商串": "文本", "CPU厂商": "文本",
     "求和": "任意",
     "最大值": "任意",
     "最小值": "任意",
@@ -2715,8 +3399,13 @@ def _没这个内置函数(名):
 def 内置返回型(名, n, 生成器):
     if 名 in ("区间", "范围"):
         return "列表<整数>"
+    if 名 in ("随机打乱", "去重", "拷贝") and 生成器.式型(n.参数[0]) == "整列":
+        return "列表<整数>"
     if 名 in ("反转", "随机打乱", "排序", "去重", "拷贝"):
         return 生成器.式型(n.参数[0]) if n.参数 else "列表"
+    if 名 in ("带序号", "enumerate"):
+        元 = 生成器.元型(生成器.式型(n.参数[0])) if n.参数 else "任意"
+        return f"列表<元组<整数，{元}>>"
     if 名 in ("映射", "筛选"):
         return "列表"
     if 名 == "归约":
@@ -2754,11 +3443,105 @@ def _参值表(g, e):
     for a in e.参数:
         代码, 型 = g.式(a)
         参.append((代码, 型))
-    return 参, [g.到值(码, 型) for 码, 型 in 参]
+    值 = []
+    for 码, 型 in 参:
+        # 定长数组是裸指针，不进「值」体系，也不当 GC 根
+        值.append("((zy_值){0})" if g.拆数组(型) is not None
+                  else g.到值(码, 型))
+    return 参, 值
+
+
+_纯数值型 = ("整数", "小数", "布尔", "空")
+
+
+def _纯数值(型):
+    """这个类型在内存里是不是纯数字（不含任何堆指针）。"""
+    return 型 in _纯数值型
+
+
+_归序 = [0]
+
+
+def _并行归约(名, 参, g):
+    """`并行求和(表)` / `并行最大(表)` / `并行最小(表)`
+
+    每片算一个局部结果放进 `槽[线]`，主线程再合起来——
+    全程不加锁，结果也一定是确定的（求和是加法，最大/最小是取极值）。
+    """
+    if len(参) != 1:
+        raise 后端不支持(f"`{名}` 只要一个实参（列表 或 定长数组）")
+    码, 型 = 参[0]
+    _归序[0] += 1
+    号 = _归序[0]
+    临 = f"zy_归{号}_a"
+    槽 = f"zy_归{号}_槽"
+    片 = f"zy_归{号}_片"
+    主 = f"zy_归{号}"
+
+    if 型 == "整列":
+        集合C = "zy_整列"
+        总长 = f"{临}->n"
+        元素 = f"{临}->a[i]"
+        取元素 = ""
+    elif 型.startswith("数组<"):
+        元素型, 长码 = g.拆数组(型)
+        if 元素型 != "整数":
+            raise 后端不支持(f"`{名}` 只认整数数组，这里是「{元素型}」")
+        集合C = "int64_t"
+        总长 = f"{长码}LL"
+        元素 = f"{临}[i]"
+        取元素 = ""
+    elif 型 == "列表" or 型.startswith("列表<"):
+        集合C = "zy_列表"
+        总长 = f"{临}->n"
+        取元素 = "        {0} = zy_值整(zy_列表取({1}, i));\n".format("V", 临)
+        元素 = "V"
+    else:
+        raise 后端不支持(
+            f"`{名}` 只认 `列表<整数>` 和 `定长数组`，这里是「{型}」")
+
+    初值 = {"并行求和": "0", "并行最大": "(-9223372036854775807LL - 1)",
+            "并行最小": "9223372036854775807LL"}[名]
+    合并 = {"并行求和": "总 += {槽}[k];",
+            "并行最大": "if ({槽}[k] > 总) 总 = {槽}[k];",
+            "并行最小": "if ({槽}[k] < 总) 总 = {槽}[k];"}[名].format(槽=槽)
+
+    if 取元素:
+        循环内 = ["        int64_t v = zy_值整(zy_列表取(%s, i));" % 临]
+    else:
+        循环内 = [f"        int64_t v = {元素};"]
+    累加 = {"并行求和": "       局 += v;",
+            "并行最大": "       if (v > 局) 局 = v;",
+            "并行最小": "       if (v < 局) 局 = v;"}[名]
+
+    g.用线程 = True
+    g.并行码.append(f"static int64_t {槽}[ZY_最多线];")
+    g.并行码.append(f"static {集合C} *{临} = NULL;")
+    g.并行码.append(f"static void {片}(int 线, int64_t 起, int64_t 止) {{")
+    g.并行码.append(f"    int64_t 局 = ({初值});")
+    g.并行码.append("    for (int64_t i = 起; i < 止; i++) {")
+    g.并行码.extend(循环内)
+    g.并行码.append(累加)
+    g.并行码.append("    }")
+    g.并行码.append(f"    {槽}[线] = 局;")
+    g.并行码.append("}")
+    g.并行码.append(f"static int64_t {主}({集合C} *l) {{")
+    g.并行码.append(f"    {临} = l;")
+    g.并行码.append(f"    int 线数 = zy_并行带({片}, (int64_t)({总长}));")
+    g.并行码.append(f"    int64_t 总 = ({初值});")
+    g.并行码.append("    for (int k = 0; k < 线数; k++) {")
+    g.并行码.append("    " + 合并)
+    g.并行码.append("    }")
+    g.并行码.append("    return 总;")
+    g.并行码.append("}")
+    return f"{主}(({集合C} *)({码}))", "整数"
 
 
 def 内置调用(名, e, g):
     参, 参值 = _参值表(g, e)
+
+    if 名 in ("并行求和", "并行最大", "并行最小"):
+        return _并行归约(名, 参, g)
 
     if 名 in ("试转整数", "试转小数"):
         码, 型 = 参[0]
@@ -2775,6 +3558,29 @@ def 内置调用(名, e, g):
             return f"(({左码}) {符} ({右码}))", "整数"
         return (f'zy_值算({self.到值(左码, 左型)}, '
                 f'{self.到值(右码, 右型)}, "{符}")'), "任意"
+
+    if 名 in ("周期计数", "CPU周期"):
+        return "zy_周期计数()", "整数"
+
+    if 名 in ("厂商串", "CPU厂商"):
+        return "zy_厂商串()", "文本"
+
+    if 名 in ("位计数", "前导零", "尾零", "字节翻转"):
+        码, 型 = 参[0]
+        if 型 != "整数":
+            raise 后端不支持(
+                f"`{名}` 要整数实参，这里是「{型}」"
+                "（先在构建工程里给它标上 `整数`）")
+        整码 = g.到型(码, 型, "整数")
+        if 名 == "位计数":
+            return f"((int64_t)__builtin_popcountll((uint64_t)({整码})))", "整数"
+        if 名 == "前导零":
+            return (f"((int64_t)((uint64_t)({整码}) ? "
+                    f"__builtin_clzll((uint64_t)({整码})) : 64))"), "整数"
+        if 名 == "尾零":
+            return (f"((int64_t)((uint64_t)({整码}) ? "
+                    f"__builtin_ctzll((uint64_t)({整码})) : 64))"), "整数"
+        return f"((int64_t)__builtin_bswap64((uint64_t)({整码})))", "整数"
 
     if 名 == "取反":
         码, 型 = 参[0]
@@ -2798,10 +3604,18 @@ def 内置调用(名, e, g):
             return f"zy_集合复({代码})", 型
         raise 后端不支持(f"`集合` 收不了「{型}」，先转成列表")
 
+    if 名 == "求和" and g.是整列(参[0][1]):
+        return f"zy_整列和({参[0][0]})", "整数"
     if 名 == "长度":
         代码, 型 = 参[0]
+        if g.是整列(型):
+            return f"((zy_整列 *)({代码}))->n", "整数"
         if 型 == "文本":
             return f"zy_文长({代码})", "整数"
+        if 型.startswith("数组<"):
+            数组 = g.拆数组(型)
+            if 数组 is not None:
+                return str(数组[1]), "整数"
         if 型.startswith("列表"):
             return f"((zy_列表 *)({代码}))->n", "整数"
         if 型.startswith("字典"):
@@ -2857,9 +3671,11 @@ def 内置调用(名, e, g):
         位 = 参[1][0] if len(参) > 1 else "0"
         return f"zy_四舍五入值({代码}, {位})", "小数"
     if 名 in ("范围", "区间"):
-        起 = 参[0][0]
-        止 = 参[1][0] if len(参) > 1 else "0"
-        return f"zy_区间({起}, {止})", "列表<整数>"
+        if len(参) >= 3:
+            return f"zy_区间步({参[0][0]}, {参[1][0]}, {参[2][0]})", "列表<整数>"
+        if len(参) == 2:
+            return f"zy_区间({参[0][0]}, {参[1][0]})", "列表<整数>"
+        return f"zy_区间(0, {参[0][0]})", "列表<整数>"
     if 名 == "随机整数":
         return f"zy_随机整数({参[0][0]}, {参[1][0]})", "整数"
     if 名 == "随机小数":
@@ -2868,20 +3684,32 @@ def 内置调用(名, e, g):
         return f"zy_随机选择({参[0][0]})", "任意"
     if 名 == "随机打乱":
         return f"zy_随机打乱({参[0][0]})", 参[0][1]
+    if 名 in ("带序号", "enumerate"):
+        列码, 列型, 元 = 参[0][0], 参[0][1], g.元型(参[0][1])
+        起 = 参[1][0] if len(参) > 1 else "0"
+        return (f"zy_带序号({列码}, {起})"), f"列表<元组<整数，{元}>>"
     if 名 == "输入":
         提示 = 参[0][0] if 参 else '""'
         return f"zy_问行({提示})", "文本"
     if 名 == "读取行":
         return "zy_读行()", "文本"
-    if 名 in ("求和",):
+    if 名 == "求和" and 参[0][1] == "整列":
+        return f"zy_整列和({参[0][0]})", "整数"
+    if 名 in ("最大值", "最大", "最小值", "最小"):
+        型 = 参[0][1]
+        元 = "整数" if 型 == "整列" else 元素型(型)
+        码 = f"zy_最值({参[0][0]}, {1 if 名 in ('最大值', '最大') else 0})"
+        # 元素型是具体的（整数/小数/文本）就把类型带出去，别退化成「任意」
+        if 元 in ("整数", "小数", "文本", "布尔"):
+            return g.取值到型(码, 元), 元
+        return 码, "任意"
+    if 名 == "求和":
         return f"zy_求和值({参[0][0]})", "任意"
-    if 名 in ("最大值", "最大"):
-        return f"zy_最值({参[0][0]}, 1)", "任意"
-    if 名 in ("最小值", "最小"):
-        return f"zy_最值({参[0][0]}, 0)", "任意"
     if 名 in ("平均值", "平均"):
         return f"zy_平均值({参[0][0]})", "小数"
     if 名 == "反转":
+        if g.是整列(参[0][1]):
+            return f"zy_整列后倒({参[0][0]})", "整列"
         return f"zy_列表倒({参[0][0]})", 参[0][1]
     if 名 == "是否空":
         代码, 型 = 参[0]
@@ -2918,6 +3746,52 @@ def 内置调用(名, e, g):
 def 内置方法(名, 对象, 对象型, e, g):
     """列表 / 字典 / 文本 / 元组 的成员方法。"""
     参, 参值 = _参值表(g, e)
+
+    if g.是整列(对象型):
+        空 = "zy_值整(0)"
+        if 名 in ("追加", "append", "添加", "加入", "push"):
+            return (f"zy_整列加({对象}, {g.到型(参[0][0], 参[0][1], '整数')}), "
+                    f"{空}"), "空"
+        if 名 == "后追加":
+            return (f"zy_整列后加({对象}, "
+                    f"{g.到型(参[0][0], 参[0][1], '整数')})"), "整列"
+        if 名 in ("插入", "insert"):
+            return (f"zy_整列插({对象}, {g.到型(参[0][0], 参[0][1], '整数')}, "
+                    f"{g.到型(参[1][0], 参[1][1], '整数')}), {空}"), "空"
+        if 名 in ("清除", "清空", "clear"):
+            return f"zy_整列清({对象}), {空}", "空"
+        if 名 in ("反转", "reverse"):
+            return f"zy_整列倒({对象}), {空}", "空"
+        if 名 == "后反转":
+            return f"zy_整列后倒({对象})", "整列"
+        if 名 in ("排序", "sort"):
+            倒序 = "1" if (参 and 参[0][1] == "布尔" and "真" in 参[0][0]) else "0"
+            return f"zy_整列排({对象}, {倒序}), {空}", "空"
+        if 名 == "后排序":
+            倒序 = "1" if (参 and 参[0][1] == "布尔" and "真" in 参[0][0]) else "0"
+            return f"zy_整列后排({对象}, {倒序})", "整列"
+        if 名 in ("包含", "contains", "含"):
+            return f"zy_整列含({对象}, {g.到型(参[0][0], 参[0][1], '整数')})", "布尔"
+        if 名 in ("查找", "index"):
+            return f"zy_整列查({对象}, {g.到型(参[0][0], 参[0][1], '整数')})", "整数"
+        if 名 in ("计数", "count"):
+            return f"zy_整列计({对象}, {g.到型(参[0][0], 参[0][1], '整数')})", "整数"
+        if 名 in ("移除", "remove"):
+            return (f"zy_整列删({对象}, {g.到型(参[0][0], 参[0][1], '整数')}), "
+                    f"{空}"), "空"
+        if 名 in ("弹出", "pop"):
+            if 参:
+                return (f"zy_整列弹({对象}, 1, "
+                        f"{g.到型(参[0][0], 参[0][1], '整数')})"), "整数"
+            return f"zy_整列弹({对象}, 0, 0)", "整数"
+        if 名 in ("复制", "copy"):
+            return f"zy_整列复({对象})", "整列"
+        if 名 == "连接":
+            隔 = 参[0][0] if 参 else '""'
+            return f"zy_整列连文({对象}, {隔})", "文本"
+        if 名 in ("长度", "len"):
+            return f"(({对象})->n)", "整数"
+        raise 后端不支持(f"C 后端不会对「整列」调 `{名}`")
 
     if 对象型.startswith("列表"):
         元素 = 元素型(对象型)
@@ -2982,9 +3856,9 @@ def 内置方法(名, 对象, 对象型, e, g):
         键型 = 内.split("，")[0].strip() if "，" in 内 else "任意"
         值型 = 内.split("，")[-1].strip() if "，" in 内 else "任意"
         if 名 in ("键", "keys"):
-            return f"zy_字典键({对象})", "列表"
+            return f"zy_字典键({对象})", f"列表<{键型}>"
         if 名 in ("值", "values"):
-            return f"zy_字典值({对象})", "列表"
+            return f"zy_字典值({对象})", f"列表<{值型}>"
         if 名 in ("条目", "items"):
             return (f"zy_字典条目({对象})",
                     f"列表<元组<{键型}，{值型}>>")
@@ -3062,6 +3936,47 @@ def 内置方法(名, 对象, 对象型, e, g):
             return f"zy_元组找({对象}, {参值[0]})", "整数"
         raise 后端不支持(f"C 后端还没有元组方法 `{名}`")
 
+    if 对象型 == "请求":
+        if 名 in ("路径", "path"):
+            return f"zy_网路径({对象})", "文本"
+        if 名 in ("方法", "method"):
+            return f"zy_网方法({对象})", "文本"
+        if 名 in ("查询", "query"):
+            if not 参:
+                raise 后端不支持("`查询` 要写参数：请.查询(\"名字\")")
+            return f"zy_网查({对象}, {g.到文(参[0][0], 参[0][1])})", "文本"
+        if 名 in ("头", "header"):
+            if not 参:
+                raise 后端不支持("`头` 要写参数：请.头(\"User-Agent\")")
+            return f"zy_网头({对象}, {g.到文(参[0][0], 参[0][1])})", "文本"
+        if 名 in ("正文", "体", "body"):
+            return f"zy_网体({对象})", "文本"
+        if 名 == "体长":
+            return f"zy_网体长({对象})", "整数"
+        if 名 == "回":
+            if len(参) < 2:
+                raise 后端不支持("`回` 要写 `请.回(状态, 类型, 正文)` 三个参数")
+            正文 = (g.到文(参[2][0], 参[2][1]) if len(参) > 2 else '""')
+            类型 = g.到文(参[1][0], 参[1][1]) if len(参) > 1 else '""'
+            return (f"zy_网回({对象}, (int){g.到型(参[0][0], 参[0][1], '整数')}, "
+                    f"{类型}, {正文}), zy_值整(0)"), "空"
+        if 名 in ("回文本", "回文"):
+            return (f"zy_网回文({对象}, {g.到文(参[0][0], 参[0][1])}), "
+                    f"zy_值整(0)"), "空"
+        if 名 == "回页面":
+            return (f"zy_网回页({对象}, {g.到文(参[0][0], 参[0][1])}), "
+                    f"zy_值整(0)"), "空"
+        if 名 == "回JSON":
+            值码 = g.到值(参[0][0], 参[0][1])
+            return (f"zy_网回JSON({对象}, {值码}), zy_值整(0)"), "空"
+        if 名 == "回文件":
+            return (f"zy_网回文件({对象}, {g.到文(参[0][0], 参[0][1])}), "
+                    f"zy_值整(0)"), "空"
+        if 名 in ("关闭", "close"):
+            return f"zy_网关套({对象}), zy_值整(0)", "空"
+        raise 后端不支持(f"C 后端还没有请求方法 `{名}`（可用：路径 方法 查询 头 "
+                        f"正文 体长 回 回文本 回页面 回JSON 回文件 关闭）")
+
     raise 后端不支持(f"C 后端不会对「{对象型}」调 `{名}`")
 
 
@@ -3074,7 +3989,8 @@ def 生成(树, 文件="<未知>", 源码=""):
 
 
 def 构建(树, 文件="<未知>", 源码="", 输出=None, 调试=False,
-         允许溢出=False, 不检查=False, 资源=None, 无控制台=False):
+         允许溢出=False, 不检查=False, 资源=None, 无控制台=False,
+         激进=False, 优化=None, 严格限制=False, 留汇编=False):
     gcc = 找编译器()
     if gcc is None:
         提示 = {
@@ -3105,17 +4021,41 @@ def 构建(树, 文件="<未知>", 源码="", 输出=None, 调试=False,
     临exe = 临基 + (".exe" if os.name == "nt" else "")
     with open(临C, "w", encoding="utf-8", newline="\n") as f:
         f.write(码)
-    参数 = [gcc, "-O2", "-o", 临exe, 临C, "-lm"]
+    # 优化档：`构建工程` 是要速度的文件，默认就上 -O3；
+    # --激进 再加机器指令集、LTO、循环展开——只在本机跑才建议用。
+    if not 优化:
+        档 = ["-O3"] if getattr(树, "构建工程", False) else ["-O2"]
+    elif isinstance(优化, str):
+        档 = [优化]
+    else:
+        档 = list(优化)
+    if 激进:
+        档 = ["-O3", "-march=native", "-flto", "-funroll-loops",
+              "-fomit-frame-pointer"]
+    参数 = [gcc] + 档 + ["-o", 临exe, 临C, "-lm"]
     if "_ZY_图像" in 码:
         参数.append("-lz")           # 图像模块要 zlib（PNG 的 DEFLATE）
+    if "_ZY_网络" in 码 and os.name == "nt":
+        参数.append("-lws2_32")      # Windows 的套接字在 winsock2 里
+    if "_ZY_线程" in 码 and os.name != "nt":
+        参数.append("-pthread")      # `并行 遍历` 要 pthread
     if 资源 and os.path.isfile(资源):
         参数.append(资源)          # windres 编出来的图标 / 版本信息
     if 无控制台 and os.name == "nt":
         参数.append("-mwindows")
+    if 严格限制:
+        参数.append("-DZY_严格限制=1")
     if not 允许溢出:
-        参数.insert(1, "-DZY_溢出允许=0")
+        参数.append("-DZY_溢出允许=0")
     else:
-        参数.insert(1, "-DZY_溢出允许=1")
+        参数.append("-DZY_溢出允许=1")
+    if 留汇编:
+        # 把编译器真正吐出的汇编留下来（想看「C 到底编成什么」时用）
+        汇参 = [gcc] + 档 + ["-S", "-o", 基 + ".s", 临C, "-lm"]
+        if 严格限制:
+            汇参.append("-DZY_严格限制=1")
+        汇参.append("-DZY_溢出允许=%d" % (1 if 允许溢出 else 0))
+        subprocess.run(汇参, capture_output=True, text=True, encoding="utf-8")
     r = subprocess.run(参数, capture_output=True, text=True, encoding="utf-8",
                        errors="replace")
     if r.returncode != 0:
