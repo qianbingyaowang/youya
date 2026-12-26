@@ -37,7 +37,8 @@ def 解释器跑(路径):
 
 
 def 构建跑(路径, 临时):
-    可执行 = os.path.join(临时, os.path.splitext(os.path.basename(路径))[0])
+    可执行 = os.path.join(临时, os.path.splitext(os.path.basename(路径))[0]
+                          + (".exe" if os.name == "nt" else ""))
     码, 出 = 跑([sys.executable, "-X", "utf8", "-m", "zwyy", "构建",
                  路径, "--输出", 可执行])
     if 码 != 0 or not os.path.exists(可执行):

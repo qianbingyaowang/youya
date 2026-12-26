@@ -18,7 +18,7 @@ from .错误 import 幼雅错误, 运行错误, 名称错误, 类型错误, 断�
 from .词法 import 内嵌语言
 from .值 import (内置函数, 幼雅函数, 幼雅类, 实例, 模块, 缓冲,
                  幼雅异常对象, 用户抛出, 返回信号, 跳出信号, 继续信号,
-                 类型名, 检视, 枚举类型, 枚举值, 外部对象)
+                 类型名, 检视, 枚举类型, 枚举值, 外部对象, 槽池, 新元素)
 
 
 # ------------------------------------------------- `py` 块的值桥（双向）
@@ -90,13 +90,21 @@ class _输出桥:
 # ---------------------------------------------------------------- 环境
 
 class 环境:
-    __slots__ = ("变量", "常量集", "父", "自身实例")
+    """一层作用域。
 
-    def __init__(self, 父=None, 自身实例=None):
+    `是函数` 区分「函数体」和「块体（循环/如果/匹配的子环境）」：
+    块体只是为了让遍历变量、解构的名字不污染外层，赋值仍应穿透到外层；
+    函数体是硬边界，赋值落在这里就是局部变量，绝不改别人的同名变量。
+    """
+
+    __slots__ = ("变量", "常量集", "父", "自身实例", "是函数")
+
+    def __init__(self, 父=None, 自身实例=None, 是函数=False):
         self.变量 = {}
         self.常量集 = set()
         self.父 = 父
         self.自身实例 = 自身实例
+        self.是函数 = 是函数
 
     def 定义(self, 名, 值, 只读=False):
         self.变量[名] = 值
@@ -148,33 +156,41 @@ class 环境:
         return None
 
     def 赋值(self, 名, 值):
-        # 快路：绝大多数赋值都是往本作用域或上一层写，先试这两次字典命中
-        变量 = self.变量
-        if 名 in 变量:
-            if 名 in self.常量集:
-                raise _只读(名)
-            变量[名] = 值
-            return
-        父 = self.父
-        if 父 is not None and 名 in 父.变量:
-            if 名 in 父.常量集:
-                raise _只读(名)
-            父.变量[名] = 值
-            return
-        env = self.找环境(名)
-        if env is not None:
-            if 名 in env.常量集:
-                raise _只读(名)
-            env.变量[名] = 值
-            return
-        环境_ = self
-        while 环境_ is not None:
-            if 环境_.自身实例 is not None and 名 in 环境_.自身实例.字段:
-                环境_.自身实例.字段[名] = 值
+        """赋值即声明，但**绝不跨函数边界**往上写。
+
+        规则的准确说法（0.12.19 起）：
+
+        - 顺着作用域链往上找，找到已有这个变量的**最近**一层就写它；
+        - 一路上碰到「函数体」这层边界还没找到 → 就在这层新开一个局部变量；
+        - 走到链尾（全局）还是没有 → 声明在全局。
+
+        这么定是因为块体（循环/如果）也在链上：顶层的
+        `循环 i ＜ 3： i += 1` 必须改到顶层那个 `i`，不能另起一个；
+        而函数里的 `i = 0` 必须是局部，哪怕顶层正好也有个 `i`。
+        0.12.19 之前这里一路往上改到底，于是模块里一句局部 `配 = 假`
+        把调用方的全局 `配` 改成了布尔——那是个真漏洞，这里是修复点。
+        """
+        env = self
+        while env is not None:
+            if 名 in env.变量:
+                if 名 in env.常量集:
+                    raise _只读(名)
+                env.变量[名] = 值
                 return
-            环境_ = 环境_.父
-        # 赋值即声明（局部）
-        self.变量[名] = 值
+            if env.自身实例 is not None and 名 in env.自身实例.字段:
+                env.自身实例.字段[名] = 值
+                return
+            if env.是函数:
+                break
+            env = env.父
+        if env is None:
+            # 链上没有函数边界也没找到：写最外层（全局）——顶层赋值即声明
+            env = self
+            顶 = self
+            while 顶.父 is not None:
+                顶 = 顶.父
+            env = 顶
+        env.变量[名] = 值
 
 
 import os as _os
@@ -221,6 +237,7 @@ class 解释器:
         self.提示 = []
         self.调试器 = None
         self.快译表 = {}          # id(语句列表) -> (语句列表, 闭包们 | None)
+        self.结构表 = {}          # 结构名 -> 幼雅类（是结构=True）
 
     # ------------------------------------------------------------ 工具
 
@@ -356,7 +373,7 @@ class 解释器:
     def 执行块(self, 语句列表, 环境_):
         # 快路：同一块语句被反复执行（循环体）时，走编好的闭包，不再逐节点分派
         if self.调试器 is None and len(语句列表) > 1:
-            快 = self._快块(语句列表)
+            快 = self._快块(语句列表, True)
             if 快 is not None:
                 for f in 快:
                     f(环境_)
@@ -364,18 +381,19 @@ class 解释器:
         for s in 语句列表:
             self.执行语句(s, 环境_)
 
-    def _快块(self, 语句列表):
+    def _快块(self, 语句列表, 允许降级=False):
         if 不快译:
             return None
-        记 = self.快译表.get(id(语句列表))
+        键 = (id(语句列表), 允许降级)
+        记 = self.快译表.get(键)
         if 记 is not None and 记[0] is 语句列表:
             return 记[1]
         from .快译 import 编译块
         try:
-            出 = 编译块(self, 语句列表)
+            出 = 编译块(self, 语句列表, 允许降级)
         except Exception:
             出 = None
-        self.快译表[id(语句列表)] = (语句列表, 出)
+        self.快译表[键] = (语句列表, 出)
         return 出
 
     def 取值快(self, 名, e, 环境_):
@@ -437,7 +455,7 @@ class 解释器:
                 零 = self._默认值(类型)
                 if len(v) < len(零):
                     v = list(v) + 零[len(v):]
-            环境_.赋值(s.名, v)
+            环境_.赋值(s.名, self._值化(v))
             return
 
         if 种 == "赋值":
@@ -558,6 +576,9 @@ class 解释器:
 
         if 种 == "类":
             return self._定义类(s, 环境_)
+
+        if 种 == "结构":
+            return self._定义结构(s, 环境_)
 
         if 种 == "枚举":
             return self._定义枚举(s, 环境_)
@@ -811,6 +832,24 @@ class 解释器:
     def _默认值(self, 类型名):
         """没写初值时按类型给零值。数组就是定长、全零。"""
         名 = (类型名 or "").strip()
+        if 名.startswith("池<") or 名.startswith("池〈"):
+            内 = 名[2:-1]
+            段 = 内.split("，") if "，" in 内 else 内.split(",")
+            if len(段) == 2:
+                try:
+                    容 = int(段[1].strip())
+                except ValueError:
+                    容 = 0
+                元素名 = 段[0].strip()
+                模板 = self._默认值(元素名)
+                if 容 > 0 and isinstance(模板, 实例):
+                    return 槽池(容, 元素名, 模板)
+            return 0
+        结构 = getattr(self, "结构表", {}).get(名)
+        if 结构 is not None:
+            新 = 实例(结构)
+            新.字段 = {k: self._值化(v) for k, v in 结构.默认值.items()}
+            return 新
         if 名.startswith("数组<") or 名.startswith("数组〈"):
             内 = 名[3:-1]
             段 = 内.split("，") if "，" in 内 else 内.split(",")
@@ -819,7 +858,8 @@ class 解释器:
             except ValueError:
                 长 = 0
             元素 = 段[0] if 段 else "整数"
-            return [self._默认值(元素)] * 长 if 长 > 0 else []
+            # 每个格子都要单独一份：值类型不能共享同一个实例
+            return [self._默认值(元素) for _ in range(长)] if 长 > 0 else []
         if 名.startswith("列表<") or 名.startswith("列表〈"):
             return []
         if 名.startswith("字典<") or 名.startswith("字典〈"):
@@ -844,6 +884,7 @@ class 解释器:
         if op != "=":
             现 = self.求值(目标, 环境_)
             右 = self._二元运算(op[0], 现, 右, s)
+        右 = self._值化(右)
 
         if 目标.种类 == "标识符":
             try:
@@ -885,7 +926,7 @@ class 解释器:
                 if 属性["设"] is None:
                     self.运行错(f"属性 `{名}` 是只读的", 节点,
                                 "没有定义 `设(值)：`，所以不能改")
-                临 = 环境(父=self.全局, 自身实例=对象)
+                临 = 环境(父=self.全局, 自身实例=对象, 是函数=True)
                 临.定义(属性["设参"] or "值", 值)
                 self._跑方法体(属性["设"], 临, 节点)
                 return
@@ -990,6 +1031,26 @@ class 解释器:
                 }
         环境_.定义(s.名, 类)
         return None
+
+    def _定义结构(self, s, 环境_):
+        """`结构 粒子`：纯数据。字段默认值在定义时就定好，之后每次新建都照它铺一份。"""
+        类 = 幼雅类(s.名, None, s.行, self.文件)
+        类.是结构 = True
+        for m in s.成员:
+            类.字段定义[m.名] = {"类型": m.类型, "默认": m.值, "修饰": set()}
+            类.默认值[m.名] = (self._默认值(m.类型) if m.值 is None
+                              else self.求值(m.值, 环境_))
+        self.结构表[s.名] = 类
+        环境_.定义(s.名, 类)
+        return None
+
+    def _值化(self, 值):
+        """结构是值类型：赋值、传参、返回都要复制一份，改副本不影响原件。"""
+        if isinstance(值, 实例) and getattr(值.类, "是结构", False):
+            新 = 实例(值.类)
+            新.字段 = {k: self._值化(v) for k, v in 值.字段.items()}
+            return 新
+        return 值
 
     def _跑方法体(self, 语句列表, 临, 节点):
         try:
@@ -1318,7 +1379,8 @@ class 解释器:
         if op == "%":
             if 数是数:
                 if R == 0:
-                    self.运行错("取模的除数为 0", 节点)
+                    self.运行错("取模的除数为 0", 节点,
+                              "取模（`%`）就是「除完剩多少」，除数同样不能是 0；先判断再算")
                 return self._收整(L % R, 节点)
             if isinstance(L, str):
                 return L % R
@@ -1371,6 +1433,13 @@ class 解释器:
         return L >= R
 
     def _取索引(self, 对象, 索引, 节点):
+        if isinstance(对象, 槽池):
+            try:
+                return 对象.格子(索引)
+            except (TypeError, IndexError):
+                self.运行错(
+                    f"池的下标 {索引!r} 不合法（容量 {对象.容量}）", 节点,
+                    "下标要写成 0 到 容量-1 的整数")
         if isinstance(对象, (list, tuple, str)):
             if not isinstance(索引, int) or isinstance(索引, bool):
                 self.运行错(
@@ -1418,12 +1487,35 @@ class 解释器:
                 return self._绑定方法(对象.已有实例, 方法, 定义类)
             self.运行错(f"父类 `{对象.类.名}` 没有成员 `{名}`", 节点)
 
+        if isinstance(对象, 槽池):
+            if 名 == "取":
+                return 内置函数("取", lambda I, 参, 标, n: 对象.取())
+            if 名 == "回收":
+                def 回收(I, 参, 标, n, 对象=对象):
+                    if len(参) != 1:
+                        I.运行错("`回收` 要一个下标参数：`回收(槽)`", n)
+                    对象.回收(参[0])
+                    return None
+                return 内置函数("回收", 回收)
+            if 名 == "清空":
+                def 清空(I, 参, 标, n, 对象=对象):
+                    对象.清空()
+                    return None
+                return 内置函数("清空", 清空)
+            if 名 == "用量":
+                return 对象.用量
+            if 名 == "容量":
+                return 对象.容量
+            self.运行错(
+                f"池没有 `{名}`", 节点,
+                "能用的是 取() / 回收(i) / 清空() / 用量 / 容量，元素用 `池[i]`")
+
         if isinstance(对象, 实例):
             属性, _类 = 对象.类.找属性(名)
             if 属性 is not None:
                 if 属性["取"] is None:
                     self.运行错(f"属性 `{名}` 没有定义 `取：`", 节点)
-                临 = 环境(父=self.全局, 自身实例=对象)
+                临 = 环境(父=self.全局, 自身实例=对象, 是函数=True)
                 return self._跑方法体(属性["取"], 临, 节点)
             if 名 in 对象.字段:
                 return 对象.字段[名]
@@ -1508,20 +1600,52 @@ class 解释器:
 
         self.运行错(
             f"「{类型名(对象)}」没有成员 `{名}`", 节点,
-            self._成员提示(对象))
+            self._成员提示(对象, 名))
 
-    def _成员提示(self, 对象):
+    def _最近成员(self, 名, 候选):
+        """成员名敲错时先给一句「是不是想写 X」，比刷一整张表有用。
+
+        中文两字词改一个字，difflib 的相似度只有 0.5，按字符重合自己算更准。
+        """
+        if not 名 or not 候选:
+            return ""
+        打分 = []
+        for c in set(候选):
+            共有 = len(set(名) & set(c))
+            分 = 共有 * 2 - abs(len(c) - len(名))
+            if 名[:1] == c[:1] and 名[:1]:
+                分 += 1
+            if 分 >= 2:
+                打分.append((分, c))
+        if not 打分:
+            return ""
+        打分.sort(reverse=True)
+        像 = [c for _, c in 打分[:2]]
+        return "是不是想写 `" + "` 或 `".join(像) + "`？\n"
+
+    def _成员提示(self, 对象, 名=None):
         if isinstance(对象, list):
-            return "列表可用：" + "、".join(sorted(B.列表方法))
+            return (self._最近成员(名, B.列表方法)
+                    + "列表可用：" + "、".join(sorted(B.列表方法)))
         if isinstance(对象, str):
-            return "文本可用：" + "、".join(sorted(B.文本方法))
+            return (self._最近成员(名, B.文本方法)
+                    + "文本可用：" + "、".join(sorted(B.文本方法)))
         if isinstance(对象, dict):
-            return "字典可用：" + "、".join(sorted(B.字典方法))
+            return (self._最近成员(名, B.字典方法)
+                    + "字典可用：" + "、".join(sorted(B.字典方法)))
         if isinstance(对象, tuple):
             return "元组可用：长度、检视"
         if isinstance(对象, set):
-            return "集合可用：" + "、".join(sorted(B.集合方法))
-        return ""
+            return (self._最近成员(名, B.集合方法)
+                    + "集合可用：" + "、".join(sorted(B.集合方法)))
+        if isinstance(对象, bool):
+            return "布尔值身上没有方法；要变成可读文本用 `文本(它)`，要参与判断直接写 `如果 它：`"
+        if isinstance(对象, (int, float)):
+            return ("数字身上没有方法：转文本用 `文本(数)`，取整用 `整数(数)`，"
+                    "四舍五入用 `取整(数)`，绝对值用 `绝对值(数)`；比较和算术直接写运算符")
+        if isinstance(对象, 幼雅类):
+            return "可用成员：" + "、".join(sorted(set(对象.字段)))
+        return "先 `显示 类型(它)` 看它到底是什么，再写 `帮助` 查它有什么；`?.` 可以安全取成员"
 
     def _查集合方法(self, 对象, 名):
         if 名 == "检视":
@@ -1548,7 +1672,7 @@ class 解释器:
 
     def _绑定方法(self, 实例_, 函数, 定义类):
         def 调用(I, 参, 标, 节点2):
-            新环境 = 环境(父=函数.闭包, 自身实例=实例_)
+            新环境 = 环境(父=函数.闭包, 自身实例=实例_, 是函数=True)
             if 实例_ is not None and 定义类 is not None and \
                     定义类.父类 is not None:
                 新环境.定义("父类", 构造器(定义类.父类, 实例_))
@@ -1572,12 +1696,12 @@ class 解释器:
             if 方法:
                 return self._执行用户函数(
                     方法, [f] + 参, 标, 节点, 自身=f,
-                    预建环境=环境(父=方法.闭包, 自身实例=f))
+                    预建环境=环境(父=方法.闭包, 自身实例=f, 是函数=True))
         self.运行错(f"「{类型名(f)}」不能被调用（不是函数）", 节点,
                     "检查名字是否写错；类要用 `新 类名(…)` 创建")
 
     def _执行用户函数(self, f, 参, 标, 节点, 自身=None, 预建环境=None):
-        环境_ = 预建环境 or 环境(父=f.闭包, 自身实例=自身)
+        环境_ = 预建环境 or 环境(父=f.闭包, 自身实例=自身, 是函数=True)
         形参 = f.参数
 
         if len(参) > len(形参):
@@ -1597,7 +1721,7 @@ class 解释器:
                 self.运行错(
                     f"`{f.名}` 缺少参数 `{名}`", 节点,
                     f"这个函数需要 {len(形参)} 个参数")
-            环境_.定义(名, 值)
+            环境_.定义(名, self._值化(值))
 
         if 标:
             self.运行错(
@@ -1608,11 +1732,11 @@ class 解释器:
         self.延迟栈.append([])
         try:
             if f.是表达式体:
-                return self.求值(f.体, 环境_)
+                return self._值化(self.求值(f.体, 环境_))
             try:
                 self.执行块(f.体, 环境_)
             except 返回信号 as r:
-                return r.值
+                return self._值化(r.值)
             return None
         finally:
             延迟 = self.延迟栈.pop()
@@ -1633,7 +1757,7 @@ class 解释器:
                     if 默认 is not None else None
         构造方法, 定义类 = 类.找方法("构造")
         if 构造方法 is not None:
-            临 = 环境(父=构造方法.闭包, 自身实例=实例_)
+            临 = 环境(父=构造方法.闭包, 自身实例=实例_, 是函数=True)
             if 定义类 is not None and 定义类.父类 is not None:
                 临.定义("父类", 构造器(定义类.父类, 实例_))
             self._执行用户函数(构造方法, 参, 标, 节点, 自身=实例_,

@@ -18,28 +18,139 @@ from .错误 import 幼雅错误, 设置语言头
 幼是起点，雅是标准。
 
 用法：
-  zwyy 运行   <文件{后缀}>     类型检查后解释执行（--不检查 跳过检查）
-  zwyy 检查   <文件{后缀}>     语法 + 类型检查，不执行（--json 给编辑器用）
-  zwyy 构建   <文件{后缀}>     编译成原生程序（C 后端 + gcc -O2，可用 --运行）
-  zwyy 格式化 <文件{后缀}>     输出规范化的源码
+  zwyy 新建   <目录名>         建一个跑得起来的工程（main{后缀} + README + .gitignore）
+  zwyy 运行   <文件{后缀}|目录>  类型检查后解释执行（--不检查 跳过检查）
+  zwyy 检查   <文件{后缀}|目录>… 语法 + 类型检查，不执行（--json 给编辑器用）
+  zwyy 构建   <文件{后缀}|目录>  编译成原生程序（C 后端 + gcc -O2，可用 --运行）
+  zwyy 格式化 <文件{后缀}|目录>… 输出规范化源码；加 --写回 直接改文件（目录默认写回）
   zwyy 悬停   <文件{后缀}> <行> <列>   光标处的类型与定义位置（--json 给编辑器用）
-  zwyy 调试   <文件{后缀}>     带断点单步跑（n 步过 / s 步进 / c 继续 / b 行 / p 表达式）
+  zwyy 调试   <文件{后缀}|目录>  带断点单步跑（n 步过 / s 步进 / c 继续 / b 行 / p 表达式）
   zwyy 打包   <文件{后缀}> --名称 记账本 --版本 1.0.0 --图标 图标.ico
   zwyy 包     新建|安装|列表|删除   项目的 依赖/ 目录管理
   zwyy 助写   <文件{后缀}>     涂鸦页 → 助写页（孩子的白话转成能跑的代码，--助写 强制）
-  zwyy 例程   <需求{后缀}>     一整件小作品：猜数字 / 判奇偶 / 算钱 / 抽选 …
+  zwyy 例程   [需求]           一整件小作品：猜数字 / 判奇偶 / 算钱 / 抽选（不带参数列清单）
   zwyy 增量   <文件{后缀}> --看  边写边看：只算孩子刚改的那几行
+  zwyy 帮助   [名字]           总表；给个名字就查那一条（幼雅 帮助 列表.追加）
   zwyy 交互                      进入交互式环境（REPL）
   zwyy 版本                      显示版本
 
+目录：路径写成目录时，有 main{后缀}（或 入口{后缀} / 主程序{后缀}）就用它，
+      只有一个文件就用那个，有好几个就列出来让你挑。
+
 简写：run / check / build / fmt / repl / version / debug / pack / pkg
       listen（助写） / recipe（例程） / watch（增量）
+
+构建选项：--激进（-O3 + 本机指令集 + LTO）
+          --允许溢出（按 C 绕回，不报溢出）
+          --严格限制（每次赋值都查值域）  --汇编（留下 .s）  --运行（编完就跑）
+          --精确行号（构建工程里也逐句刷行号，默认只在循环外刷）
+          --全部错误（一次列全，不截断 5 条）
+
+第一次用：
+  幼雅 新建 我的第一个程序      → 幼雅 运行 我的第一个程序
+  幼雅 例程 猜数字              → 照着它改，比看文档快
+  想系统学：先看我.txt / 文档/命令行.md / 《幼雅完全教程》
+  报错看不懂：提示里会指出「是不是想写 X」，照改就行【ZY 开头是幼雅自己的错误码】
 """
 
 
+编码们 = ("utf-8-sig", "utf-8", "gb18030", "gbk", "big5", "latin-1")
+
+
 def _读文件(路径):
-    with open(路径, "r", encoding="utf-8-sig") as f:
-        return f.read()
+    """按最可能的中文编码一档一档试。
+
+    Windows 记事本「另存为 ANSI」出来的是 GBK，UTF-8 直接读会炸；
+    latin-1 兜底保证再怪的字节也能读进来（顶多是乱码，不会崩）。
+    """
+    with open(路径, "rb") as f:
+        原始 = f.read()
+    for 码 in 编码们:
+        try:
+            return 原始.decode(码)
+        except UnicodeDecodeError:
+            continue
+    return 原始.decode("utf-8", "replace")
+
+
+# ---------------------------------------------------------------- 目录 / 批量
+入口名们 = ("main" + 后缀, "入口" + 后缀, "主程序" + 后缀)
+
+用法表 = {
+    "运行": f"<文件{后缀}|目录> [--不检查]",
+    "检查": f"<文件{后缀}|目录> … [--json]",
+    "构建": f"<文件{后缀}|目录> [--运行] [--激进]",
+    "格式化": f"<文件{后缀}|目录> … [--写回]",
+    "悬停": f"<文件{后缀}> <行> <列> [--json]",
+    "调试": f"<文件{后缀}|目录> [断点行…]",
+    "打包": f"<文件{后缀}> --名称 记账本 --版本 1.0.0",
+    "助写": f"<文件{后缀}>",
+    "增量": f"<文件{后缀}> [--看]",
+    "例程": "[需求文字]（不带参数列出所有例程）",
+}
+
+
+def _目录里的幼雅文件(目录):
+    """目录里（不往里钻）的幼雅文件，按名字排序。"""
+    try:
+        名们 = sorted(os.listdir(目录))
+    except OSError:
+        return []
+    出 = []
+    for n in 名们:
+        if n.startswith(".") or not n.endswith(后缀):
+            continue
+        p = os.path.join(目录, n)
+        if os.path.isfile(p):
+            出.append(p)
+    return 出
+
+
+def _递归幼雅文件(目录):
+    """目录连同子目录里的全部幼雅文件（跳过 . 开头与 __pycache__）。"""
+    出 = []
+    for 底, 子们, 名们 in os.walk(目录):
+        子们[:] = [x for x in 子们 if not x.startswith(".") and x != "__pycache__"]
+        for n in sorted(名们):
+            if n.endswith(后缀) and not n.startswith("."):
+                出.append(os.path.join(底, n))
+    return sorted(出)
+
+
+def _找入口(目录):
+    """在目录里挑入口：main.zwyy / 入口.zwyy / 主程序.zwyy，否则唯一的那个。
+
+    挑不出来就返回 None，让调用方把候选列给人看 —— 猜错文件比报错更糟。
+    """
+    for 名 in 入口名们:
+        p = os.path.join(目录, 名)
+        if os.path.isfile(p):
+            return p
+    文件们 = _目录里的幼雅文件(目录)
+    if len(文件们) == 1:
+        return 文件们[0]
+    return None
+
+
+def _相近文件提示(路径):
+    """找不到文件时，看看同目录有没有名字相近的：`主程序.zwyy` 敲成 `主程续.zwyy`。"""
+    目录 = os.path.dirname(os.path.abspath(路径)) or "."
+    目标 = os.path.basename(路径)
+    if not os.path.isdir(目录):
+        return
+    try:
+        候选 = [n for n in os.listdir(目录) if n.endswith(后缀)]
+    except OSError:
+        return
+    if not 候选:
+        return
+    import difflib
+    像 = difflib.get_close_matches(目标, 候选, n=3, cutoff=0.5)
+    if not 像:
+        if len(候选) <= 8:
+            sys.stderr.write("这个目录里有：" + "、".join(候选) + "\n")
+        return
+    sys.stderr.write("是不是想打开：" + "、".join(像) + "\n")
 
 
 def _类型错误们(路径, 源码, 树):
@@ -65,11 +176,27 @@ def _教学一次一个(档, 总数):
     return 引导, 后话
 
 
-def _打印类型错误(错误列表, 上限=30):
-    for e in 错误列表[:上限]:
+def _打印类型错误(错误列表, 上限=None):
+    """默认只打前 5 条：一次摆 30 个错，人只会关掉窗口。
+
+    想看全就 `--全部错误`（上限 30）。多行报错里同一处重复报的，这里再去一次重。
+    """
+    if 上限 is None:
+        上限 = 30 if ("--全部错误" in sys.argv or "--all-errors" in sys.argv) else 5
+    去过 = []
+    见过 = set()
+    for e in 错误列表:
+        键 = (e.文件, e.行, e.列, str(e.消息))
+        if 键 in 见过:
+            continue
+        见过.add(键)
+        去过.append(e)
+    for e in 去过[:上限]:
         sys.stderr.write(e.渲染() + "\n\n")
-    if len(错误列表) > 上限:
-        sys.stderr.write(f"…… 还有 {len(错误列表) - 上限} 个错误没列出\n")
+    if len(去过) > 上限:
+        sys.stderr.write(
+            f"…… 还有 {len(去过) - 上限} 个错误没列出"
+            f"（加 `--全部错误` 一次看全）\n")
 
 
 def _错误转JSON(路径, 错误列表):
@@ -95,7 +222,13 @@ def _报错(e, 静默=False):
     if isinstance(e, 幼雅错误):
         sys.stderr.write(e.渲染() + "\n")
     elif type(e).__name__ == "后端不支持":
-        sys.stderr.write(f"幼雅 构建不了 · {e}\n")
+        # 「还做不到」也是错误的一种，统一带码，别让它变成一句没编号的抱怨
+        行们 = ["  │ " + 段.strip() for 段 in str(e).splitlines() if 段.strip()]
+        sys.stderr.write("幼雅 未实现〔ZY6001〕 · 构建不了\n")
+        sys.stderr.write("\n".join(行们) + "\n")
+        sys.stderr.write(
+            "  │ 提示：这条只挡「构建成原生」，不挡解释器——按 F5 或 `幼雅 运行` 一样跑，"
+            "逻辑不用改。\n")
     else:
         sys.stderr.write(f"幼雅 内部错误 · {type(e).__name__}: {e}\n")
 
@@ -171,12 +304,156 @@ def 命令增量(路径, 参数=None):
         return 0
 
 
+def 命令新建(目录):
+    """建一个跑得起来的工程目录：main.zwyy + README.md + .gitignore。"""
+    目录 = 目录 or ""
+    if not 目录:
+        sys.stderr.write("用法：幼雅 新建 <目录名>\n"
+                         "  例：幼雅 新建 记账本\n"
+                         "      幼雅 新建 .        （就在当前目录建）\n")
+        return 2
+    真 = os.path.abspath(目录)
+    名 = os.path.basename(真.rstrip(os.sep)) or "我的工程"
+    主 = os.path.join(真, "main" + 后缀)
+    if os.path.exists(主):
+        sys.stderr.write(f"{主} 已经在了，我不覆盖。要新工程就换个目录名。\n")
+        return 2
+    try:
+        os.makedirs(真, exist_ok=True)
+    except OSError as e:
+        sys.stderr.write(f"建不了目录 {目录}：{e}\n")
+        return 2
+
+    主程序 = f'''# {名} —— 幼雅 工程
+# 跑起来：幼雅 运行 main{后缀}      （入口叫 main{后缀}，也可以写 幼雅 运行 .）
+
+显示 "你好，{名}！"
+
+定义 平方（n：整数）-> 整数：
+    返回 n * n
+
+遍历 [1, 2, 3, 4, 5] 中 i：
+    显示 "「{{i}}」的平方是「{{平方（i）}}」"
+'''
+    with open(主, "w", encoding="utf-8", newline="\n") as f:
+        f.write(主程序)
+
+    读我 = f'''# {名}
+
+幼雅（zwyy）工程。入口是 `main{后缀}`。
+
+| 想干什么 | 敲什么 |
+| --- | --- |
+| 跑起来 | `幼雅 运行 main{后缀}`（或 `幼雅 运行 .`） |
+| 只检查不跑 | `幼雅 检查 .` |
+| 排版 | `幼雅 格式化 . --写回` |
+| 编成原生程序 | `幼雅 构建 main{后缀} --运行` |
+| 查某个东西怎么用 | `幼雅 帮助 列表.追加` |
+
+工程变大以后怎么放：同目录的 `别的{后缀}` 直接 `导入 别的`；
+想分文件夹就用 `导入 子目录.工具`（自动找 `子目录/工具{后缀}`）。
+'''
+    with open(os.path.join(真, "README.md"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(读我)
+
+    忽 = """__pycache__/
+*.pyc
+*.o
+*.obj
+*.exe
+"""
+    with open(os.path.join(真, ".gitignore"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(忽)
+
+    print(f"✓ 建好了：{真}")
+    for n in ("main" + 后缀, "README.md", ".gitignore"):
+        print("  " + n)
+    print(f"\n下一步：幼雅 运行 {主}")
+    return 0
+
+
+def 命令帮助(参数):
+    """`幼雅 帮助` 摆总表；`幼雅 帮助 列表.追加` 直接查那一条，不必先进 REPL。"""
+    from . import 帮助 as 帮助模块
+    词们 = [a for a in 参数 if not a.startswith("-")]
+    if not 词们:
+        print(帮助)
+        return 0
+    名 = " ".join(词们).strip()
+    条 = 帮助模块.找(名)
+    if 条 is None and "." in 名:
+        # `列表.追加` 这种写法很自然，但条目可能就叫 `追加`
+        短 = 名.split(".")[-1]
+        条 = 帮助模块.找(短)
+        if 条 is not None:
+            名 = 短
+    if 条 is not None:
+        print(帮助模块.渲染(名))
+        return 0
+    # 库名（`帮助 随机`）、`帮助 库`、错误码（`帮助 ZY3101`）都走 渲染全部
+    备 = 帮助模块.渲染全部(名)
+    if 备 and not 备.startswith("没有叫"):
+        print(备)
+        return 0
+    像 = 帮助模块.相似(名)
+    if 像:
+        sys.stderr.write(f"没有 `{名}` 这一条。是不是想查：{'、'.join(像)}\n"
+                         f"（照这个样子敲：幼雅 帮助 {像[0]}）\n")
+        return 2
+    sys.stderr.write(f"没有 `{名}` 这一条。只敲 `幼雅 帮助` 能看到全部。\n")
+    return 2
+
+
+def 命令批量(命令, 路径们, 选项):
+    """检查 / 格式化 一起吃多文件和整个目录。"""
+    文件们 = []
+    for p in 路径们:
+        if os.path.isdir(p):
+            文件们.extend(_递归幼雅文件(p))
+        elif os.path.isfile(p) and p.endswith(后缀):
+            文件们.append(p)
+    文件们 = sorted(set(文件们))
+    if not 文件们:
+        sys.stderr.write(f"没找到要处理的 {后缀} 文件\n")
+        return 2
+    写回 = (命令 == "格式化") and ("--预览" not in 选项)
+    好, 坏 = [], []
+    for f in 文件们:
+        if 命令 == "检查":
+            print(f"\n--- {f}")
+            码 = 命令检查(f, 输出json=False)
+        else:
+            码 = 命令格式化(f, 写回=写回)
+        (好 if 码 == 0 else 坏).append(f)
+    print()
+    if 命令 == "检查":
+        print(f"检查完 {len(文件们)} 个文件：{len(好)} 个通过，{len(坏)} 个有问题")
+    elif 写回:
+        print(f"已格式化 {len(好)} 个文件" + (f"；{len(坏)} 个有语法错没动" if 坏 else ""))
+    else:
+        print(f"预览 {len(好)} 个文件（想看内容就一次给一个文件；要落盘去掉 --预览）")
+    for f in 坏:
+        print("  没通过：" + f)
+    return 0 if not 坏 else 1
+
+
 def 命令例程(路径, 参数=None):
     """整份需求 → 整份能跑的程序（猜数字、判奇偶、算钱、抽选…）。"""
-    from .例程 import 生成
+    from .例程 import 生成, 例程表
     from .助写 import 导出作品
     设置语言头(f"幼雅 {版本}")
-    需求 = _读文件(路径)
+    if not 路径:
+        # 不带参数：把能做的都摆出来，比报错有用
+        print("幼雅能做这些整件小作品（幼雅 例程 猜数字 照这个样子敲）：\n")
+        for 词们, 名, _ in 例程表:
+            print(f"  {名:<14}说一句带「{词们[0]}」的话就行")
+        print("\n也可以给一个装了需求的文件：幼雅 例程 需求.txt")
+        print("在交互环境里同样能直接敲 `例程 猜数字`，只给代码不落盘。")
+        return 0
+    if os.path.isfile(路径):
+        需求 = _读文件(路径)
+    else:
+        需求 = 路径                     # 直接把那句话说给我，省得建文件
     名, 码, 说法 = 生成(需求)
     if not 码:
         sys.stderr.write(说法 + "\n")
@@ -468,7 +745,8 @@ def 命令构建(路径, 参数=None):
                                     调试=("--调试" in 参数 or "-g" in 参数),
                                     激进=("--激进" in 参数),
                                     严格限制=("--严格限制" in 参数),
-                                    留汇编=("--汇编" in 参数))
+                                    留汇编=("--汇编" in 参数),
+                                    精确行号=("--精确行号" in 参数))
     except 后端不支持 as e:
         _报错(e)
         return 1
@@ -492,7 +770,7 @@ def 命令构建(路径, 参数=None):
     return 0
 
 
-def 命令格式化(路径):
+def 命令格式化(路径, 写回=False):
     from .语法 import 解析
     from .格式化 import 格式化源码
     设置语言头(f"幼雅 {版本}")
@@ -502,27 +780,187 @@ def 命令格式化(路径):
     except 幼雅错误 as e:
         _报错(e)
         return 1
-    sys.stdout.write(格式化源码(源码))
+    新 = 格式化源码(源码)
+    if 写回:
+        if 新 == 源码:
+            print(f"（不用改）{路径}")
+            return 0
+        with open(路径, "w", encoding="utf-8", newline="\n") as f:
+            f.write(新)
+        省 = len(源码) - len(新)
+        print(f"已格式化：{路径}（{省:+d} 字节）" if 省 else f"已格式化：{路径}")
+        return 0
+    sys.stdout.write(新)
     return 0
+
+
+# ---------------------------------------------------------------- REPL 的输入增强
+
+def _交互历史文件():
+    return os.path.join(os.path.expanduser("~"), ".zwyy_历史")
+
+
+def _补全候选(取词, text):
+    全部词 = 取词()
+    if "." in text:
+        前 = text.rsplit(".", 1)[0]
+        候选 = [w for w in 全部词 if w.startswith(前 + ".")]
+    else:
+        候选 = [w for w in 全部词 if w.startswith(text)]
+    return 候选[:60]
+
+
+def _装输入增强(取词):
+    """REPL 的 ↑↓ 历史与 Tab 补全。拿不到就老老实实退回裸 input。
+
+    三档：
+    1. Linux / macOS：自带 `readline`。
+    2. Windows + Python 3.13 以上：自带 `_pyrepl.readline`（新版交互环境那套），
+       先 `_setup({})` 把 `input` 换成带行编辑的版本，再换上自己的补全器。
+    3. 都没有（老 Windows 或管道喂命令）：不打补丁，只提示一句。
+
+    历史存 `~/.zwyy_历史`，下次进来还能翻上一次敲过的东西。
+    """
+    if os.environ.get("ZWYY_不用行编辑"):
+        return None
+    if not (getattr(sys.stdin, "isatty", lambda: False)()):
+        return None                  # 管道 / 重定向：行编辑没意义，裸 input 最稳
+    库 = None
+    try:
+        import readline as 库
+    except Exception:                # noqa: BLE001
+        try:
+            from _pyrepl import readline as 库      # Python 3.13+ Windows 自带
+            库._setup({})
+        except Exception:            # noqa: BLE001
+            return None
+    try:
+        历史 = _交互历史文件()
+        if os.path.exists(历史):
+            库.read_history_file(历史)
+    except Exception:                # noqa: BLE001
+        pass
+    try:
+        库.set_history_length(2000)
+    except Exception:                # noqa: BLE001
+        pass
+
+    def 补(text, state):
+        if state == 0:
+            补.候选 = _补全候选(取词, text)
+        return 补.候选[state] if state < len(补.候选) else None
+
+    补.候选 = []
+    try:
+        库.set_completer(补)
+        # 别把 `.` 当分隔符，`列表.追` 要整体拿去补
+        库.set_completer_delims(" \t\n=:：，,（）()[]【】。；;+-*/<>!\"'")
+    except Exception:                # noqa: BLE001
+        pass
+    try:
+        库.parse_and_bind("tab: complete")
+        库.parse_and_bind("set editing-mode emacs")
+    except Exception:                # noqa: BLE001
+        pass
+    return 库
+
+
+def _存交互历史(readline):
+    try:
+        readline.write_history_file(_交互历史文件())
+    except Exception:                # noqa: BLE001
+        pass
+
+
+def _交互命令(行):
+    """交互环境里直接敲命令行命令（例程 / 新建 / 检查 / 格式化）。
+
+    返回 True 表示这一行已被当成命令处理掉，不再逐行当代码解析。
+    """
+    段 = 行.split(None, 1)
+    头 = 段[0]
+    尾 = 段[1].strip() if len(段) > 1 else ""
+    try:
+        if 头 in ("检查", "格式化"):
+            if not 尾:
+                print(f"用法：{头} <文件或目录>"
+                      + ("  [--预览]" if 头 == "格式化" else ""))
+                return True
+            选项 = []
+            if "--预览" in 尾:
+                选项 = ["--预览"]
+                尾 = 尾.replace("--预览", "").strip()
+            命令批量(头, [尾], 选项)
+            return True
+        if 头 in ("新建", "建工程", "新工程"):
+            if not 尾:
+                print("用法：新建 <目录>   （例：新建 我的第一个程序）")
+                return True
+            命令新建(尾)
+            return True
+        if 头 == "例程":
+            if not 尾:
+                命令例程("", None)
+                return True
+            # 交互里只给代码，不落盘；想存成品就退出去用 `幼雅 例程 需求 名字.zwyy`
+            sys.argv.append("--不存")
+            try:
+                命令例程(尾, None)
+            finally:
+                sys.argv.remove("--不存")
+            return True
+    except 幼雅错误 as e:
+        _报错(e)
+        return True
+    except SystemExit:
+        return True
+    return False
 
 
 def 命令交互():
     from .运行时 import 解释器
     from .语法 import 解析
+    from .词法 import 关键字集
     设置语言头(f"幼雅 {版本}")
-    print(f"幼雅 {版本} 交互环境（输入 退出 结束）")
     I = 解释器("<交互>")
+
+    def 取词():
+        词 = set(关键字集)
+        try:
+            from . import 帮助 as 帮助模块
+            词.update(帮助模块.名字们())
+        except Exception:            # noqa: BLE001
+            pass
+        try:
+            词.update(I.全局.变量.keys())
+        except Exception:            # noqa: BLE001
+            pass
+        return sorted(词)
+
+    readline = _装输入增强(取词)
+    print(f"幼雅 {版本} 交互环境（输入 退出 结束）")
+    print("先试：例程 · 帮助 显示 · 新建 我的程序 —— 这几样在交互里能直接敲")
+    if readline is not None:
+        print("↑↓ 翻历史，Tab 补全（关键字 / 内置 / 库成员 / 自己的变量），Ctrl+C 清空当前输入")
+    else:
+        print("（这台机器没有 readline：↑↓ 历史和 Tab 补全用不了，其他照旧）")
     缓冲 = []
     while True:
         try:
             提示符 = "＞＞＞ " if not 缓冲 else "…   "
             行 = input(提示符)
-        except (EOFError, KeyboardInterrupt):
+        except KeyboardInterrupt:
+            缓冲 = []                # Ctrl+C 只清这一坨，不退出去
+            print()
+            continue
+        except EOFError:
             print()
             break
-        if not 缓冲 and 行.strip() in ("退出", "quit", "exit"):
+        if not 缓冲 and 行.strip() in ("退出", "quit", "exit", "再见"):
             break
         if not 行.strip():
+            continue
+        if not 缓冲 and _交互命令(行.strip()):
             continue
         缓冲.append(行)
         源码 = "\n".join(缓冲)
@@ -549,6 +987,8 @@ def 命令交互():
             else:
                 sys.stderr.write(f"幼雅 内部错误 · {type(e).__name__}: {e}\n")
         缓冲 = []
+    if readline is not None:
+        _存交互历史(readline)
     return 0
 
 
@@ -563,6 +1003,8 @@ def 命令交互():
     "pkg": "包", "包": "包", "依赖": "包",
     "助写": "助写", "写": "助写", "listen": "助写",
     "例程": "例程", "小作品": "例程", "recipe": "例程",
+    "新建": "新建", "建工程": "新建", "新工程": "新建",
+    "new": "新建", "init": "新建", "create": "新建",
     "增量": "增量", "边写边看": "增量", "watch": "增量",
     "运行": "运行", "检查": "检查", "格式化": "格式化",
     "交互": "交互", "版本": "版本", "构建": "构建", "编译": "构建",
@@ -694,25 +1136,70 @@ def 主(参数):
         return 2
 
     if 命令 == "帮助":
-        print(帮助)
-        return 0
+        return 命令帮助(参数[1:])
     if 命令 == "版本":
+        import platform
+        import sys as _sys
         print(f"{语言名} {版本}")
+        print(f"Python {platform.python_version()} · {platform.system()} "
+              f"{platform.machine()} · 解释器 {_sys.executable}")
+        print("报障时把这两行一起贴上，能省不少来回。")
         return 0
     if 命令 == "交互":
         return 命令交互()
     if 命令 == "包":
         from .包管理 import 命令包
         return 命令包(参数[1:])
+    if 命令 == "例程":
+        return 命令例程(参数[1] if len(参数) > 1 else None, 参数[2:])
+    if 命令 == "新建":
+        return 命令新建(参数[1] if len(参数) > 1 else "")
 
     余 = 参数[1:]
     if not 余:
-        sys.stderr.write(f"缺文件名：zwyy {命令} <文件{suffix}>\n")
+        sys.stderr.write(f"缺参数：幼雅 {命令} {用法表.get(命令, '<文件' + 后缀 + '>')}\n")
         return 2
+
+    if 命令 in ("检查", "格式化"):
+        文件们 = []
+        for a in 余:
+            if a.startswith("-"):
+                continue
+            if not os.path.exists(a):
+                sys.stderr.write(f"找不到：{a}\n")
+                _相近文件提示(a)
+                return 2
+            文件们.append(a)
+        if not 文件们:
+            sys.stderr.write(f"缺参数：幼雅 {命令} {用法表[命令]}\n")
+            return 2
+        if len(文件们) == 1 and os.path.isfile(文件们[0]):
+            if 命令 == "检查":
+                return 命令检查(文件们[0], 输出json=("--json" in 余))
+            return 命令格式化(文件们[0], 写回=("--写回" in 余 or "-w" in 余))
+        return 命令批量(命令, 文件们, 余)
+
     路径 = 余[0]
     if not os.path.exists(路径):
         sys.stderr.write(f"找不到文件：{路径}\n")
+        _相近文件提示(路径)
         return 2
+    if os.path.isdir(路径):
+        入口 = _找入口(路径)
+        if 入口 is None:
+            候选 = _目录里的幼雅文件(路径)
+            if not 候选:
+                sys.stderr.write(f"{路径} 是个目录，里面没有 {后缀} 文件\n")
+                return 2
+            sys.stderr.write(f"{路径} 是个目录，里面有 {len(候选)} 个文件，我不替你猜：\n")
+            for c in 候选[:12]:
+                sys.stderr.write("  " + c + "\n")
+            sys.stderr.write(f"\n挑一个写上：幼雅 {命令} {候选[0]}\n"
+                             f"想让它自己认，就把入口命名成 main{后缀}\n")
+            return 2
+        sys.stderr.write(f"（用目录入口：{入口}）\n")
+        路径 = 入口
+        余 = [路径] + 余[1:]
     if 命令 == "悬停":
         if len(余) < 3:
             sys.stderr.write("用法：zwyy 悬停 <文件> <行> <列> [--json]\n")

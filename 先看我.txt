@@ -1,14 +1,14 @@
-幼雅（zwyy）0.12.16 —— 三分钟上手
+幼雅（zwyy）0.12.18 —— 三分钟上手
 ==================================
 
 先看自己下的是哪个包
-    Windows 免安装版（youya-0.12.16-portable.zip）：
+    Windows 免安装版（youya-<版本>-portable.zip，下载页里按版本号挑）：
         Python 已经装在包里的 python\ 文件夹，什么都不用装。
         解压 → 双击 创建桌面快捷方式.bat（桌面就多出「幼雅IDE」和「幼雅（终端）」）
         → 双击桌面图标就能写代码。跳过下面第 1 步。
-    Windows 标准版（youya-0.12.16.zip）：
+    Windows 标准版（youya-<版本>.zip）：
         需要先做第 1 步装 Python。
-    Linux / macOS（youya-0.12.16.tar.gz）：
+    Linux / macOS（youya-<版本>.tar.gz）：
         绝大多数发行版自带 python3，直接  sh 幼雅.sh  （IDE 用 sh 幼雅IDE.sh）。
         想连桌面图标一起建：sh 创建桌面快捷方式.sh
         注意：IDE 要图形桌面（X 或 Wayland）。纯命令行服务器上没有桌面，
@@ -22,7 +22,7 @@
         Fedora         sudo dnf install python3 python3-tkinter
         macOS          brew install python-tk
 
-先试涂鸦页（0.12.16 新）
+先试涂鸦页
     打开 D:\幼雅\IDE\幼雅IDE.pyw（或桌面「幼雅IDE」），一开就是一张涂鸦页，
     照着说话写：我要在屏幕显示你好。停手不到一秒，右边就出能跑的代码。
 
@@ -38,10 +38,14 @@
     书里 214 段代码全部真跑过，抄一段就能用。
 
 常用命令（Windows 在文件夹里按住 Shift 右键 → 在此处打开 PowerShell）
-    python 幼雅.py 运行 示例\你好.zwyy      跑一个文件
-    python 幼雅.py 检查 示例\你好.zwyy      只检查语法和类型
+    python 幼雅.py 新建 我的工程            建一个能直接跑的工程（main.zwyy + README）
+    python 幼雅.py 运行 示例\你好.zwyy      跑一个文件；给个目录就跑目录里的 main.zwyy
+    python 幼雅.py 检查 .                   把整个目录的 .zwyy 都查一遍
+    python 幼雅.py 格式化 . --写回          按统一风格排版（改文件）
     python 幼雅.py 构建 示例\原生.zwyy --运行   编译成原生程序再跑（需要 gcc / clang）
-    python 幼雅.py 交互                    进入交互模式
+    python 幼雅.py 交互                    进入交互模式（↑↓ 翻历史，Tab 补全）
+    python 幼雅.py 帮助 列表.追加           查一个名字怎么用，不用先进交互模式
+    python 幼雅.py 例程 猜数字              给一句话，直接生成一整份能跑的小作品
     python 幼雅.py 帮助                    看全部子命令
     Linux/macOS 把 `python 幼雅.py` 换成 `sh 幼雅.sh` 就行。
 

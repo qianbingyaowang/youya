@@ -766,6 +766,20 @@ static const char *zy_文件 = "";
 if (zy_行 > 0) snprintf(e.位置, sizeof e.位置, "%s:%d", zy_文件, zy_行);
 ```
 
+**0.12.25 起：构建工程不刷循环体内的行号。** 行号是全局 `int`，热循环里每迭代多写两次就是两次内存写，还会挡住循环优化（实测「列表追加 30 万 + 求和」慢 30%）。规则：
+
+```python
+def _要刷行号(self):
+    if self.精确行号:            # --精确行号
+        return True
+    if not self.构建中():         # 普通构建：一直逐句精确
+        return True
+    return not bool(self.循环界)  # 构建工程：循环体内不刷，只留循环头
+```
+
+`self.循环界` 是进入循环体时 `append`、退出时 `pop` 的栈，`语句()` 用它判断「现在在不在循环里」。
+`试错` 块的整段生成期间临时把 `self.精确行号` 置真——那里要看清到底哪句炸的，而且试错块本来就不是热路径。
+
 `main` 头部写 `zy_文件 = "<basename>";`（`json.dumps(..., ensure_ascii=False)` 转义）。
 `构建(..., 调试=True)` → `生成C(..., 调试=True)` → 生成器 `self.调试`，CLI 走 `-g` / `--调试`。
 

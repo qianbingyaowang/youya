@@ -29,6 +29,44 @@ def _错(I, 节点, 消息, 提示=""):
     I.运行错(消息, 节点, 提示)
 
 
+# ---------------------------------------------------------------- 证书
+# Windows 上偶尔会碰到「系统根证书 store 里没这条链」：
+#   [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate
+# 大多数情况是这台 Python 自带的证书包太旧 / 被精简了。三条出路，按顺序试：
+#   1. 装了 certifi 就叠上它的 cacert.pem（最省事，跨平台都对）
+#   2. 环境变量 ZWYY_不验证书=1 —— 明确放弃验签（自签/内网站点用这个）
+#   3. 都没有就老实报错，把原因写清楚，别只说「请求失败」
+_上下文缓存 = {}
+
+
+def _取上下文():
+    """https 用的 SSLContext（按「验 / 不验」两种各缓存一份）。"""
+    不验 = os.environ.get("ZWYY_不验证书", "").strip() not in ("", "0", "假", "false")
+    键 = "不验" if 不验 else "验"
+    if 键 in _上下文缓存:
+        return _上下文缓存[键]
+    import ssl
+    if 不验:
+        上下文 = ssl._create_unverified_context()
+    else:
+        上下文 = ssl.create_default_context()
+        try:
+            import certifi
+            路径 = certifi.where()
+            if 路径 and os.path.isfile(路径):
+                上下文.load_verify_locations(cafile=路径)
+        except Exception:
+            pass
+    _上下文缓存[键] = 上下文
+    return 上下文
+
+
+def _是证书错(文):
+    return ("CERTIFICATE_VERIFY_FAILED" in 文
+            or "certificate verify failed" in 文
+            or "unable to get local issuer certificate" in 文)
+
+
 def _头字典(对):
     """响应头是 email.message 那种，一对一对取，别用 .items()。"""
     出 = {}
@@ -65,7 +103,8 @@ def _请求(I, 节点, 网址, 头, 数据=None, 方法=None, 超时=默认超�
         方法 = "POST"
     请 = urllib.request.Request(网址, data=体, headers=合头, method=方法)
     try:
-        with urllib.request.urlopen(请, timeout=超时) as 响:
+        上下文 = _取上下文() if 网址.lower().startswith("https://") else None
+        with urllib.request.urlopen(请, timeout=超时, context=上下文) as 响:
             原 = 响.read()
             状态 = 响.status
             头对 = 响.headers
@@ -85,6 +124,12 @@ def _请求(I, 节点, 网址, 头, 数据=None, 方法=None, 超时=默认超�
         elif "Connection refused" in 文:
             _错(I, 节点, f"对方拒绝了连接：{网址}",
                 "地址对不对？端口开没开？")
+        elif _是证书错(文):
+            _错(I, 节点, f"对方站点的证书验不过：{网址}",
+                "这台机器的证书包不全（Windows 上常见）。三条路："
+                "① pip install certifi 后重跑；"
+                "② 设环境变量 ZWYY_不验证书=1 放弃验签（只对可信内网站点这么干）；"
+                "③ 确认是不是对方证书过期了")
         else:
             _错(I, 节点, f"请求失败：{文}", f"网址：{网址}")
     except TimeoutError:

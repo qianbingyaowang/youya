@@ -1295,9 +1295,10 @@ class 幼雅IDE(tk.Tk):
                 else:
                     continue
             用 = int(权重.get(名, 0) or 0)
-            项.append((-(int(基) + 24 * 用), len(名), 名, 类别))
+            句 = 行[7] if len(行) > 7 else ""
+            项.append((-(int(基) + 24 * 用), len(名), 名, 类别, 句))
         项.sort()
-        return [(名, 类别) for _, _, 名, 类别 in 项]
+        return [(名, 类别, 句) for _, _, 名, 类别, 句 in 项]
 
     def _补全键(self, event=None):
         if event is not None and event.keysym in ("Down", "Up", "Prior", "Next"):
@@ -1333,15 +1334,18 @@ class 幼雅IDE(tk.Tk):
                     selectforeground="#ffffff", font=(self.字体, self.字号))
         self.补全框.configure(bg=色["边框"])
         列.delete(0, "end")
-        for i, (名, 类别) in enumerate(项们):
-            列.insert("end", f"{i + 1:>2} {名}" + ("   · " + 类别 if 类别 and "." in 名 else ""))
+        for i, (名, 类别, 句) in enumerate(项们):
+            尾 = "   · " + 类别 if 类别 and "." in 名 else ""
+            if 句:
+                尾 += "   " + (句 if len(句) <= 22 else 句[:21] + "…")
+            列.insert("end", f"{i + 1:>2} {名}" + 尾)
         高 = min(len(项们), 补全露几行)
         列.configure(height=高)
         列.selection_clear(0, "end")
         列.selection_set(0)
         列.activate(0)
-        最宽 = max(len(名) for 名, _ in 项们)
-        宽 = max(160, int((最宽 + 9) * self.字号 * 1.15) + 18)
+        最宽 = max(len(项[0]) + (len(项[2]) + 6 if 项[2] else 0) for 项 in 项们)
+        宽 = max(160, int((min(最宽, 46) + 9) * self.字号 * 1.15) + 18)
         x = self.编辑.winfo_rootx() + b[0]
         y = self.编辑.winfo_rooty() + b[1] + b[3] + 2
         屏宽 = self.winfo_screenwidth()

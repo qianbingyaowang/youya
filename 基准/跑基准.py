@@ -82,6 +82,18 @@ def 时间(秒):
     return f"{秒 * 1000:.2f} ms"
 
 
+def 编译工程版(源码, 目标):
+    """把源码复制一份，首行加 `构建工程`，编成 -O3 产物。"""
+    原文 = open(源码, encoding="utf-8").read()
+    临时源 = 目标 + ".工程.zwyy"
+    with open(临时源, "w", encoding="utf-8") as f:
+        f.write("构建工程\n\n" + 原文)
+    subprocess.run([sys.executable, 启动器, "构建", 临时源, "--输出", 目标],
+                   cwd=这里, check=True, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.STDOUT, text=True)
+    return 目标
+
+
 def 主():
     if not 有gcc():
         print("没找到 gcc，C 这一列会空着")
@@ -91,49 +103,57 @@ def 主():
         源码 = os.path.join(这里, 名 + ".zwyy")
         py文件 = os.path.join(这里, 名 + ".py")
         c文件 = os.path.join(这里, 名 + ".c")
+        后缀 = ".exe" if os.name == "nt" else ""
 
         解释结果, 解释花 = 量([sys.executable, 启动器, "运行", 源码, N])
 
         原生结果 = 原生花 = None
+        工程结果 = 工程花 = None
+        c结果 = c结果3 = c花 = c花3 = None
         if 有gcc():
-            可执行 = os.path.join(临时, 名 + (".exe" if os.name == "nt" else ""))
+            可执行 = os.path.join(临时, 名 + 后缀)
             subprocess.run([sys.executable, 启动器, "构建", 源码, "--输出", 可执行],
                            cwd=这里, check=True, stdout=subprocess.DEVNULL,
                            stderr=subprocess.STDOUT, text=True)
             原生结果, 原生花 = 量([可执行, N])
 
+            工程exe = 编译工程版(源码, os.path.join(临时, 名 + "_工程" + 后缀))
+            工程结果, 工程花 = 量([工程exe, N])
+
+            for 档, 键 in (("-O2", "o2"), ("-O3", "o3")):
+                cbin = os.path.join(临时, f"c{序号}_{键}" + 后缀)
+                subprocess.run(["gcc", 档, "-o", cbin, c文件], check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+                r, t = 量([cbin, N])
+                if 档 == "-O2":
+                    c结果, c花 = r, t
+                else:
+                    c结果3, c花3 = r, t
+
         py结果, py花 = 量([sys.executable, py文件, N])
 
-        c结果 = c花 = None
-        if 有gcc():
-            cbin = os.path.join(临时, f"c{序号}" + (".exe" if os.name == "nt" else ""))
-            subprocess.run(["gcc", "-O2", "-o", cbin, c文件], check=True,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-            c结果, c花 = 量([cbin, N])
-
         所有 = {"幼雅解释器": 解释结果, "幼雅原生": 原生结果,
-                "Python": py结果, "C": c结果}
+                "幼雅工程": 工程结果, "Python": py结果, "C-O2": c结果,
+                "C-O3": c结果3}
         有值 = {k: v for k, v in 所有.items() if v is not None}
         if len(set(有值.values())) != 1:
-            raise SystemExit(f"「{名}」四路结果不一致：{有值}")
+            raise SystemExit(f"「{名}」各路结果不一致：{有值}")
 
-        表.append((名, 说明, 解释花, 原生花, py花, c花))
+        表.append((名, 说明, 解释花, 原生花, 工程花, py花, c花, c花3))
         print(f"· {名} 已量完（结果 {解释结果}）")
 
     print()
     print(f"平台：{platform.system()} {platform.release()} / Python {platform.python_version()}"
-          f" / gcc {'-O2' if 有gcc() else '无'}｜每个跑 {次数} 次取最快，只算计算本体（不含启动）")
+          f" / gcc 11.4｜每路跑 {次数} 次取最快，只算计算本体（不含进程启动）")
     print()
-    print("| 题目 | 幼雅 解释器 | 幼雅 原生(exe) | Python 3 | C (-O2) | 原生 = C × ? | 解释器 = Python × ? |")
+    print("| 题目 | 幼雅 解释器 | 幼雅 原生 -O2 | 幼雅 工程 -O3 | C -O2 | C -O3 | 工程 / C-O3 |")
     print("| --- | --- | --- | --- | --- | --- | --- |")
-    for 名, 说明, 解释花, 原生花, py花, c花 in 表:
-        原生比 = f"{原生花 / c花:.2f}" if (原生花 and c花) else "—"
-        解释比 = f"{解释花 / py花:.0f}" if py花 else "—"
-        print(f"| {说明} | {时间(解释花)} | {时间(原生花)} | {时间(py花)} | "
-              f"{时间(c花)} | {原生比} | {解释比} |")
+    for 名, 说明, 解释花, 原生花, 工程花, py花, c花, c花3 in 表:
+        比 = f"{工程花 / c花3:.2f}×" if (工程花 and c花3) else "—"
+        print(f"| {说明} | {时间(解释花)} | {时间(原生花)} | {时间(工程花)} | "
+              f"{时间(c花)} | {时间(c花3)} | **{比}** |")
     print()
-    print("（「原生 = C × ?」＝幼雅原生的倍数，1 就是跟 C 一样快；"
-          "「解释器 = Python × ?」＝幼雅解释器比 Python 慢几倍。）")
+    print("（「工程 / C-O3」＝幼雅工程件的耗时是同类手写 C 的几倍，越接近 1 越好。）")
     shutil.rmtree(临时, ignore_errors=True)
 
 

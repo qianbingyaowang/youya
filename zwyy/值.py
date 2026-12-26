@@ -49,6 +49,8 @@ class 幼雅类:
         self.字段定义 = {}     # 名 -> {"类型","默认","修饰"}
         self.方法 = {}         # 名 -> 幼雅函数
         self.属性 = {}         # 名 -> {"取","设","设参","类型"}
+        self.是结构 = False    # 值类型：赋值/传参/返回都复制
+        self.默认值 = {}       # 结构专用：字段 -> 定好的默认值
 
     def 链(self):
         类 = self
@@ -85,6 +87,68 @@ class 实例:
 
     def __repr__(self):
         return f"<{self.类.名} 实例>"
+
+
+class 槽池:
+    """`池<粒子, 10000>` 在解释器里的样子。
+
+    真实的存储在原生端是一整块连续内存；这里用列表模拟同样的语义：
+    取 是 O(1)（空栈弹出）、回收 是 O(1)（压栈）、清空 是 O(1)（重置栈）。
+    解释器本身慢，但行为必须和原生端一模一样，否则双引擎对照就白做了。
+    """
+
+    def __init__(self, 容量, 元素名, 元素模板):
+        self.容量 = 容量
+        self.元素名 = 元素名
+        self.模板 = 元素模板
+        self.存 = [None] * 容量
+        self.空 = list(range(容量 - 1, -1, -1))
+
+    @property
+    def 用量(self):
+        return self.容量 - len(self.空)
+
+    def 取(self):
+        if not self.空:
+            return -1
+        槽 = self.空.pop()
+        self.存[槽] = 新元素(self.模板)
+        return 槽
+
+    def 回收(self, 下标):
+        if not isinstance(下标, int) or 下标 < 0 or 下标 >= self.容量:
+            return
+        if len(self.空) >= self.容量:
+            return
+        self.空.append(下标)
+
+    def 清空(self):
+        self.存 = [None] * self.容量
+        self.空 = list(range(self.容量 - 1, -1, -1))
+
+    def 格子(self, 下标):
+        """读一个格子：还没取过的槽按零值铺好（和原生端 memset 后的样子一致）。"""
+        if not isinstance(下标, int):
+            raise TypeError("池下标必须是整数")
+        if not (-self.容量 <= 下标 < self.容量):
+            raise IndexError(下标)
+        if self.存[下标] is None:
+            self.存[下标] = 新元素(self.模板)
+        return self.存[下标]
+
+    def __repr__(self):
+        return f"<池 {self.元素名} 容量{self.容量} 用量{self.用量}>"
+
+
+def 新元素(模板):
+    """照模板复制一份新的元素（结构是值类型，必须深一层）。"""
+    if isinstance(模板, 实例):
+        新 = 实例(模板.类)
+        新.字段 = {k: 新元素(v) for k, v in 模板.字段.items()}
+        return 新
+    if isinstance(模板, list):
+        return [新元素(x) for x in 模板]
+    return 模板
 
 
 class 外部对象:

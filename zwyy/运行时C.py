@@ -294,6 +294,19 @@ typedef struct zy_错 {
 } zy_错;
 
 /* 错误对象转文本：和解释器 `显示 错误` 的写法对齐（<错误 类型：描述>） */
+static void zy_致命(const char *消息);
+
+/* 拷一份文本：错误对象的描述住在 `试错` 的局部栈里，
+   直接 `zy_值文(e->描述)` 塞进字典，函数一返回就变成悬空指针。 */
+static const char *zy_文持(const char *s) {
+    if (!s) return "";
+    size_t n = strlen(s);
+    char *b = (char *)malloc(n + 1);
+    if (!b) zy_致命("内存不够");
+    memcpy(b, s, n + 1);
+    return b;
+}
+
 static const char *zy_错文(zy_错 *e) {
     static char 轮[4][420];
     static int 序 = 0;
@@ -627,7 +640,8 @@ typedef struct { int64_t *a; size_t n, cap; } zy_整列;
 
 static zy_整列 *zy_整列新(void) {
     zy_整列 *z = (zy_整列 *)malloc(sizeof(zy_整列));
-    z->n = 0; z->cap = 4;
+    z->n = 0; z->cap = 32;   /* 整列起步就给 32：构建工程里全是「一上来猛追加」的热循环，
+                                从 4 起翻倍要多走 3 次 realloc 和几轮小拷贝 */
     z->a = (int64_t *)malloc((size_t)z->cap * sizeof(int64_t));
     return z;
 }
@@ -1150,6 +1164,102 @@ static zy_值 zy_值实例(void *p, const char *名) {
     return x;
 }
 
+/* 任意值上调用户类自己的方法（`桩.次数()`、`上级.深度()`、`构子.加(片)`）：
+   C 后端给每个类、每个方法槽生成一个统一入口 (自, 个数, 参表)，
+   这里按「类名 + 槽号」查到它再转发。 */
+static const char *zy_值显文(zy_值 v);   /* 后面才定义，这里先声明 */
+
+typedef zy_值 (*zy_统方法)(void *自, int64_t 个, const zy_值 *参);
+typedef struct { const char *类; int64_t 槽; zy_统方法 码; } zy_统项;
+static zy_统项 *zy_统表 = NULL;
+static int64_t zy_统数 = 0, zy_统容 = 0;
+
+static void zy_统加(const char *类, int64_t 槽, zy_统方法 码) {
+    if (zy_统数 == zy_统容) {
+        zy_统容 = zy_统容 ? zy_统容 * 2 : 32;
+        zy_统表 = (zy_统项 *)realloc(zy_统表, sizeof(zy_统项) * (size_t)zy_统容);
+        if (!zy_统表) zy_致命("内存不够");
+    }
+    zy_统表[zy_统数].类 = 类;
+    zy_统表[zy_统数].槽 = 槽;
+    zy_统表[zy_统数].码 = 码;
+    zy_统数++;
+}
+
+static zy_值 zy_任调实例(zy_值 自, int64_t 槽, int64_t 个, const zy_值 *参) {
+    if (自.kind != ZY_实例) {
+        zy_致命(zy_拼("这个值身上没有方法可调，它是：", zy_值显文(自)));
+        return zy_值整(0);
+    }
+    const zy_类 *类 = ((zy_头 *)(intptr_t)自.u)->类型;
+    if (类) {
+        for (int64_t k = 0; k < zy_统数; k++) {
+            if (zy_统表[k].槽 == 槽 && strcmp(zy_统表[k].类, 类->名) == 0)
+                return zy_统表[k].码((void *)(intptr_t)自.u, 个, 参);
+        }
+        zy_致命(zy_拼("这个类上没有这个方法：", 类->名));
+    } else {
+        zy_致命("这个值没有类型信息");
+    }
+    return zy_值整(0);
+}
+
+/* 任意实例按字段名取：（类和字段名在生成期就定了，这里只是查两张表） */
+typedef zy_值 (*zy_取字型)(void *自, int64_t 号);
+typedef struct { const char *类; zy_取字型 码; } zy_字项;
+static zy_字项 *zy_字表 = NULL;
+static int64_t zy_字数 = 0, zy_字容 = 0;
+
+static void zy_字加(const char *类, zy_取字型 码) {
+    if (zy_字数 == zy_字容) {
+        zy_字容 = zy_字容 ? zy_字容 * 2 : 32;
+        zy_字表 = (zy_字项 *)realloc(zy_字表, sizeof(zy_字项) * (size_t)zy_字容);
+        if (!zy_字表) zy_致命("内存不够");
+    }
+    zy_字表[zy_字数].类 = 类;
+    zy_字表[zy_字数].码 = 码;
+    zy_字数++;
+}
+
+typedef struct { const char *名; int64_t 号; } zy_字名项;
+static zy_字名项 *zy_字名表 = NULL;
+static int64_t zy_字名数 = 0, zy_字名容 = 0;
+
+static void zy_字名加(const char *名, int64_t 号) {
+    if (zy_字名数 == zy_字名容) {
+        zy_字名容 = zy_字名容 ? zy_字名容 * 2 : 64;
+        zy_字名表 = (zy_字名项 *)realloc(zy_字名表, sizeof(zy_字名项) * (size_t)zy_字名容);
+        if (!zy_字名表) zy_致命("内存不够");
+    }
+    zy_字名表[zy_字名数].名 = 名;
+    zy_字名表[zy_字名数].号 = 号;
+    zy_字名数++;
+}
+
+static int64_t zy_字段号(const char *名) {
+    if (名) {
+        for (int64_t k = 0; k < zy_字名数; k++)
+            if (strcmp(zy_字名表[k].名, 名) == 0) return zy_字名表[k].号;
+    }
+    return -1;
+}
+
+static zy_值 zy_值字段(zy_值 自, const char *键, int64_t 号) {
+    if (!键) 键 = "";
+    if (自.kind == ZY_实例 && 自.u) {
+        const zy_类 *类 = ((zy_头 *)(intptr_t)自.u)->类型;
+        if (类) {
+            for (int64_t k = 0; k < zy_字数; k++) {
+                if (strcmp(zy_字表[k].类, 类->名) == 0)
+                    return zy_字表[k].码((void *)(intptr_t)自.u, 号);
+            }
+        }
+    }
+    zy_致命(zy_拼("`", zy_拼(键, zy_拼("` 取不出来（这个值是 ",
+          zy_拼(zy_值显文(自), "），它所在的类没有登记字段")))));
+    return zy_值整(0);
+}
+
 /* 协议值（void *）：静态上只知道协议，显示时问运行期真实类 */
 static zy_值 zy_值协议(void *p) {
     zy_值 x;
@@ -1354,6 +1464,21 @@ static const char *zy_值文本(zy_值 v) {
     return b.p ? b.p : "";
 }
 
+
+static const char *zy_值显示(zy_值 v) {
+    if (v.kind == ZY_文本) return v.s ? v.s : "";
+    return zy_值文本(v);
+}
+
+static const char *zy_连接(zy_列表 *l, const char *隔) {
+    zy_缓 b; b.p = NULL; b.n = 0; b.cap = 0;
+    zy_缓写(&b, "");
+    for (int64_t i = 0; i < l->n; i++) {
+        if (i) zy_缓写(&b, 隔);
+        zy_缓写(&b, zy_值显示(l->a[i]));
+    }
+    return b.p ? b.p : "";
+}
 
 /* ---------------- 文本运行库：一律按 UTF-8 码点算长度 / 下标 / 切片 ---------------- */
 
@@ -2059,7 +2184,7 @@ static const char *zy_转十六进制(const char *文) {
 }
 
 static zy_列表 *zy_读取字节(const char *路径) {
-    FILE *f = fopen(路径, "rb");
+    FILE *f = zy_开文件(路径, "rb");
     if (!f) zy_致命(zy_拼("文件不存在：", 路径));
     fseek(f, 0, SEEK_END);
     long 长 = ftell(f);
@@ -2076,7 +2201,7 @@ static zy_列表 *zy_读取字节(const char *路径) {
 
 static void zy_写入字节(const char *路径, zy_列表 *l) {
     if (!l) zy_致命("文件.写入字节：第二项要一串字节");
-    FILE *f = fopen(路径, "wb");
+    FILE *f = zy_开文件(路径, "wb");
     if (!f) zy_致命(zy_拼("写入失败：", 路径));
     for (int64_t i = 0; i < l->n; i++) {
         if (l->a[i].kind != ZY_整数) {
@@ -2168,7 +2293,7 @@ static zy_列表 *zy_列目录(const char *路径) {
     FindClose(手);
     if (数 > 1) qsort(名们, (size_t)数, sizeof(char *), zy_比名字);
     for (int64_t i = 0; i < 数; i++) {
-        zy_列表增(l, zy_值文(名们[i]));
+        zy_列表增(l, zy_值文(zy_文拷(名们[i])));   /* zy_值文 不复制，先拷再放 */
         free(名们[i]);
     }
     free(名们);
@@ -2193,7 +2318,7 @@ static zy_列表 *zy_列目录(const char *路径) {
     if (数 > 1) qsort(名们, (size_t)数, sizeof(char *), zy_比名字);
     zy_列表 *l = zy_列表新();
     for (int64_t i = 0; i < 数; i++) {
-        zy_列表增(l, zy_值文(名们[i]));
+        zy_列表增(l, zy_值文(zy_文拷(名们[i])));   /* zy_值文 不复制，先拷再放 */
         free(名们[i]);
     }
     free(名们);
@@ -2451,7 +2576,12 @@ static const char *zy_值型名(zy_值 v) {
     case ZY_元组: return "元组";
     case ZY_集合: return "集合";
     case ZY_实例: return "实例";
-    default: return "空";
+    default:
+        /* ZY_函数 = 10，只在「值即函数」那段定义；这里用数字判，
+           免得拼接顺序一变就编不过。函数值以前落到 default 报「空」，
+           和解释器的 `类型()` 不一致（原生说空、解释器说函数）。 */
+        if (v.kind == 10) return "函数";
+        return "空";
     }
 }
 
