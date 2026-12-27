@@ -416,6 +416,74 @@ class 幼雅IDE(tk.Tk):
         except OSError:
             pass
 
+    # ------------------------------------------------------------ 欢迎（0.12.38）
+    def _欢迎页(self):
+        """第一次打开 IDE 见到的三选一：新建 / 看样例 / 体检。
+
+        新手最怕的是「空白编辑器 + 一排看不懂的菜单」。这页只给三件事，
+        右下角可以勾掉，勾了就再也不出现（写进 IDE/配置.json 的 欢迎 键）。
+        """
+        窗 = tk.Toplevel(self)
+        窗.title("欢迎用幼雅")
+        窗.transient(self)
+        窗.resizable(False, False)
+        窗.configure(bg=色["背景"])
+        宽, 高 = 560, 380
+        try:
+            窗.geometry(f"{宽}x{高}+{self.winfo_rootx() + 120}+{self.winfo_rooty() + 90}")
+        except Exception:                      # noqa: BLE001
+            pass
+
+        tk.Label(窗, text="幼雅 · 用中文写程序", bg=色["背景"], fg=色["前景"],
+                 font=(self.字体, 20, "bold")).pack(pady=(26, 4))
+        tk.Label(窗, text=f"版本 {self.版本}", bg=色["背景"], fg=色["行号"],
+                 font=(self.字体, 10)).pack()
+        tk.Label(窗, text="第一次用，从这三件事里挑一件就行：", bg=色["背景"],
+                 fg=色["前景"], font=(self.字体, 11)).pack(pady=(18, 10))
+
+        条 = tk.Frame(窗, bg=色["背景"])
+        条.pack()
+
+        def 钮(文, 说明, 干):
+            框 = tk.Frame(条, bg=色["工具栏"], padx=10, pady=8)
+            框.pack(side="left", padx=6)
+            tk.Button(框, text=文, width=12, font=(self.字体, 12, "bold"),
+                      command=干).pack()
+            tk.Label(框, text=说明, bg=色["工具栏"], fg=色["行号"],
+                     font=(self.字体, 9), wraplength=120, justify="left").pack(pady=(6, 0))
+
+        def 看样例():
+            窗.destroy()
+            样例 = os.path.join(示例目录, "第一个程序.zwyy")
+            if os.path.exists(样例):
+                self._打开(样例)
+                self._运行()
+            else:
+                self.状态.config(text="示例文件被删了：重开一次 IDE 会自动补回来。")
+
+        def 体检():
+            窗.destroy()
+            self._环境体检()
+
+        钮("新建程序", "在 工程/ 里开一个\n能直接 F5 的工程", lambda: (窗.destroy(), self._新文件()))
+        钮("看一个样例", "打开示例并运行，\n看看中文代码长什么样", 看样例)
+        钮("体检一下", "机器跑不跑得动、\n缺什么，一眼看清", 体检)
+
+        不显 = tk.BooleanVar(value=False)
+        tk.Checkbutton(窗, text="以后不再显示这一页", variable=不显, bg=色["背景"],
+                       fg=色["行号"], selectcolor=色["背景"], activebackground=色["背景"],
+                       font=(self.字体, 9)).pack(pady=(18, 2))
+
+        def 关掉():
+            if 不显.get():
+                self.设置["欢迎"] = False
+                self._写配置()
+            窗.destroy()
+
+        tk.Button(窗, text="先自己看看", command=关掉).pack()
+        窗.protocol("WM_DELETE_WINDOW", 关掉)
+        窗.lift()
+
     # ------------------------------------------------------------ 界面
     def _建菜单(self):
         条 = tk.Menu(self)
@@ -564,6 +632,7 @@ class 幼雅IDE(tk.Tk):
                         command=self._闻声转义)
         工具.add_separator()
         工具.add_command(label="打开配置文件夹", command=self._开配置目录)
+        工具.add_command(label="环境体检 / 一键配置…", command=self._环境体检)
         工具.add_command(label="重置窗口大小", command=self._重置窗口)
         条.add_cascade(label="工具", menu=工具)
         self.工具菜单 = 工具
@@ -3028,6 +3097,101 @@ class 幼雅IDE(tk.Tk):
             "Tab / Shift+Tab  缩进 / 反缩进",
         ]), parent=self)
 
+    def _环境体检(self):
+        """把 `幼雅 环境` 搬进界面：列出问题，能修的一键修掉。"""
+        try:
+            if 根目录 not in sys.path:
+                sys.path.insert(0, 根目录)
+            from zwyy import 环境 as 环境模块
+        except Exception as e:                          # noqa: BLE001
+            messagebox.showinfo("环境体检", f"环境模块没找到：{e}", parent=self)
+            return
+
+        窗 = tk.Toplevel(self)
+        窗.title("环境体检 · 一键配置")
+        窗.transient(self)
+        窗.geometry("660x520")
+        窗.minsize(520, 400)
+
+        tk.Label(窗, anchor="w", justify="left",
+                 text="下面就是幼雅 需要的东西。带 ! 或 ✗ 的，点「一键修好」自动处理；\n"
+                      "修不了的会写清一步步怎么做，不用去翻环境变量。").pack(
+            fill="x", padx=12, pady=(10, 6))
+
+        文 = tk.Text(窗, wrap="word", height=20)
+        文.pack(fill="both", expand=True, padx=12)
+        文.configure(state="disabled")
+
+        底 = tk.Frame(窗)
+        底.pack(fill="x", padx=12, pady=10)
+
+        状态 = {"项们": [], "日志": []}
+
+        def 画():
+            文.configure(state="normal")
+            文.delete("1.0", "end")
+            for 一 in 状态["日志"]:
+                文.insert("end", f"  · {一}\n")
+            if 状态["日志"]:
+                文.insert("end", "\n")
+            标 = {"好": "✓", "警告": "!", "缺": "✗"}
+            项们 = 状态["项们"]
+            if not 项们:
+                文.insert("end", "检查没跑起来，点「重新检查」再试一次。\n")
+            for 一 in 项们:
+                文.insert("end", f"{标[一.状态]} {一.名}：{一.值}\n")
+                if 一.状态 != "好":
+                    文.insert("end", f"    {一.说明}\n")
+                    if 一.建议:
+                        文.insert("end", f"    怎么办：{一.建议}\n")
+                    文.insert("end", "    能自动修：" + ("是\n\n" if 一.可修
+                                                   else "不行，得按上面做一次\n\n"))
+            坏 = [一 for 一 in 项们 if 一.状态 != "好"]
+            if 项们 and not 坏:
+                文.insert("end", "\n都没问题，直接写代码吧。\n")
+            文.configure(state="disabled")
+            修钮.config(state="normal" if any(一.可修 for 一 in 坏) else "disabled")
+
+        def 干(自动修):
+            try:
+                项们 = 环境模块.全部检查()
+                日志 = []
+                if 自动修:
+                    日志, 项们 = 环境模块.修复(项们)
+            except Exception as e:                      # noqa: BLE001
+                项们, 日志 = [], [f"检查时出错：{type(e).__name__}: {e}"]
+            状态["项们"], 状态["日志"] = 项们, 日志
+            try:
+                窗.after(0, 画)
+            except Exception:                           # noqa: BLE001
+                pass
+
+        def 刷新(自动修=False):
+            文.configure(state="normal")
+            文.delete("1.0", "end")
+            文.insert("end", "正在修……（几秒钟）\n" if 自动修 else "正在检查……\n")
+            文.configure(state="disabled")
+            修钮.config(state="disabled")
+            threading.Thread(target=干, args=(自动修,), daemon=True).start()
+
+        def 复制():
+            文.configure(state="normal")
+            内容 = 文.get("1.0", "end-1c")
+            文.configure(state="disabled")
+            self.clipboard_clear()
+            self.clipboard_append(内容)
+            self._状态("环境体检内容已复制，直接粘给别人看就行")
+            窗.destroy()
+
+        修钮 = tk.Button(底, text="一键修好", width=12, command=lambda: 刷新(True))
+        修钮.pack(side="left")
+        tk.Button(底, text="重新检查", width=10,
+                  command=lambda: 刷新(False)).pack(side="left", padx=8)
+        tk.Button(底, text="复制诊断信息", command=复制).pack(side="left")
+        tk.Button(底, text="关掉", width=8, command=窗.destroy).pack(side="right")
+
+        刷新(False)
+
     def _关于(self):
         messagebox.showinfo("关于", "\n".join([
             f"幼雅 IDE · 语言版本 {self.版本}",
@@ -3075,6 +3239,8 @@ def main():
     else:
         # 一开就是涂鸦页：孩子不用先学会「新建」，看见的就是能照说话写的那一页
         界._新建涂鸦页("幼儿")
+    if 界.设置.get("欢迎") is not False:
+        界.after(250, 界._欢迎页)
     界.mainloop()
     return 0
 

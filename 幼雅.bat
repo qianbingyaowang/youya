@@ -1,4 +1,7 @@
 @echo off
+rem 幼雅：gcc 路径（一键配置写的）
+if exist "D:\dev\msys64\ucrt64\bin\gcc.exe" set "PATH=%PATH%;D:\dev\msys64\ucrt64\bin"
+
 chcp 65001 >nul
 cd /d "%~dp0"
 set "PY="

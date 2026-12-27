@@ -21,17 +21,21 @@
     python tools\\检查教程示例.py 跑            # 只跑 "跑" / "构建" 这类要执行块
     python tools\\检查教程示例.py -v            # 打印每块结果
 
-基准数字（0.12.19 云机复跑）：
+基准数字（0.12.35 本机复跑）：
 
-    总数 232 段 = 175 跑 + 27 错 + 5 多文件跑 + 3 多文件错
-                  + 2 构建 + 6 纯检查 + 1 不比对 + 14 片段
+    总数 266 段 = 184 跑 + 26 错 + 6 多文件跑 + 3 多文件错
+                  + 2 构建 + 7 纯检查 + 1 不比对 + 37 片段
 
-    结果：218 过 · 0 挂 · 14 跳过
+    结果：229 过 · 0 挂 · 37 跳过（约 54 秒）
 
 改了教程、数字变了，必须同时改三处，否则视为未收口：
     1) 本段注释的这组数字
-    2) 《幼雅完全教程》开头「现在 218 段跑通、0 段失败、14 段跳过」那句
+    2) 《幼雅完全教程》开头「现在 229 段跑通、0 段失败、37 段跳过」那句
     3) 《文档/变更日志.md》当前版本条目里的同一组数字
+
+注意：块里写了 `导入 音律` 这类生态库的，检查器会自动把
+`库\辅助工程师开发专用文件夹\` 下的同名库（连同它自己导入的库）拷进沙箱，
+所以音乐示例能真跑；但 `演奏` 写 wav 很慢（约 8 秒/秒音频），单个块超 300 秒判超时。
 """
 import io
 import os
@@ -70,7 +74,7 @@ def 读块(路径):
             i += 1
         if i >= len(行们):
             raise SystemExit("第 %d 行的代码块没有收尾 ```" % (起))
-        块们.append((起, 标注, "\n".join(代码行) + "\n"))
+        块们.append((起 + 1, 标注, "\n".join(代码行) + "\n"))
         i += 1
     return 块们
 
@@ -95,6 +99,33 @@ def 抓期望输出(代码):
 
 文件标 = re.compile(r"^#\s*@文件[:：]\s*(\S+)\s*$")
 入口标 = re.compile(r"^#\s*@入口[:：]\s*(\S+)\s*$")
+
+库目录 = os.path.join(根, "库", "辅助工程师开发专用文件夹")
+导入标 = re.compile(r"^\s*导入\s+([^\s#，,；;]+)", re.M)
+
+
+def 需拷库(代码):
+    """块里 `导入` 了生态库，就把这些库（连同它们自己导入的）算出来。
+
+    生态库都在 `库\辅助工程师开发专用文件夹`，`导入` 只找同目录，
+    所以跑块之前要把它们拷进沙箱，不然「找不到模块 音律」。
+    """
+    要 = []
+    待办 = [m.group(1).strip() for m in 导入标.finditer(代码)]
+    while 待办:
+        名 = 待办.pop().split(".")[-1]
+        if 名 in 要:
+            continue
+        路 = os.path.join(库目录, 名 + ".zwyy")
+        if not os.path.isfile(路):
+            continue
+        要.append(名)
+        try:
+            源 = io.open(路, encoding="utf-8").read()
+        except OSError:
+            continue
+        待办.extend(m.group(1).strip() for m in 导入标.finditer(源))
+    return 要
 
 
 def 拆多文件(代码):
@@ -141,6 +172,9 @@ def 查一块(标注, 代码, 第几条, 详细=False):
     标注集 = set(标注.replace("，", " ").replace(",", " ").split())
     沙箱 = tempfile.mkdtemp(prefix="教程%03d_" % 第几条)
     try:
+        for 名 in 需拷库(代码):
+            shutil.copyfile(os.path.join(库目录, 名 + ".zwyy"),
+                            os.path.join(沙箱, 名 + ".zwyy"))
         源码 = os.path.join(沙箱, "例.zwyy")
         io.open(源码, "w", encoding="utf-8", newline="\n").write(代码)
         基 = [Python, "-X", "utf8", os.path.join(根, "幼雅.py")]

@@ -79,6 +79,8 @@ def 剥内嵌指令(源):
             留.append(行文)
             continue
         种, 参 = m.group(1), m.group(2)
+        # 行尾注释不算名字：`导入幼雅 生命, 名字   # 一个个点名`
+        参 = re.split(r"\s*(?:#|//)", 参, 1)[0].strip()
         if 种 == "导入幼雅":
             导入 = _合名单(导入, _拆名单(参))
         else:
@@ -322,10 +324,35 @@ class 词法器:
             return True
         return 结果[-1].类型 in ("NEWLINE", "INDENT", "DEDENT")
 
+    @staticmethod
+    def _剥py行注释(行):
+        """去掉行尾的 Python 注释，`#` 在字符串里不算。
+
+        只用来判「这行是不是 `end` 收尾」：`end   # 收尾注释` 得算收尾，
+        `y = 1  # end` 不能因为注释里有个 end 就误判成收尾。
+        """
+        引 = None
+        i = 0
+        while i < len(行):
+            c = 行[i]
+            if 引:
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == 引:
+                    引 = None
+            elif c in "\"'":
+                引 = c
+            elif c == "#":
+                return 行[:i]
+            i += 1
+        return 行
+
     def _读py块(self, pos, 行, 列, 缩进, 语言="py"):
         """从 `py` 右边开始原样吞字符，直到行末独立的 `end`。
 
         返回 (行, 列, 新位置, 源码)。多行段按所在块的缩进整体左移。
+        `end` 后面可以跟注释（`end  # 收尾`），注释不算内容。
         """
         源码 = self.源码
         n = len(源码)
@@ -337,7 +364,7 @@ class 词法器:
             底 = 源码.find("\n", pos)
             行末 = n if 底 < 0 else 底
             本行 = 源码[pos:行末]
-            裁 = 本行.rstrip(" \t")
+            裁 = self._剥py行注释(本行).rstrip(" \t")
             if 严收尾:
                 # 整行只有 `end`，或者行末是「 end」（C 的 `x->send` 不算）
                 是收尾 = 裁.strip() == "end" or 裁.endswith(" end")

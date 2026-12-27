@@ -31,13 +31,14 @@ from .错误 import 幼雅错误, 设置语言头
   zwyy 例程   [需求]           一整件小作品：猜数字 / 判奇偶 / 算钱 / 抽选（不带参数列清单）
   zwyy 增量   <文件{后缀}> --看  边写边看：只算孩子刚改的那几行
   zwyy 帮助   [名字]           总表；给个名字就查那一条（幼雅 帮助 列表.追加）
+  zwyy 环境   [--修] [--json]  自检这台机器能不能跑幼雅；--修 自动补齐（装 gcc、建快捷方式…）
   zwyy 交互                      进入交互式环境（REPL）
   zwyy 版本                      显示版本
 
 目录：路径写成目录时，有 main{后缀}（或 入口{后缀} / 主程序{后缀}）就用它，
       只有一个文件就用那个，有好几个就列出来让你挑。
 
-简写：run / check / build / fmt / repl / version / debug / pack / pkg
+简写：run / check / build / fmt / repl / version / debug / pack / pkg / env
       listen（助写） / recipe（例程） / watch（增量）
 
 构建选项：--激进（-O3 + 本机指令集 + LTO）
@@ -49,6 +50,7 @@ from .错误 import 幼雅错误, 设置语言头
 第一次用：
   幼雅 新建 我的第一个程序      → 幼雅 运行 我的第一个程序
   幼雅 例程 猜数字              → 照着它改，比看文档快
+  卡住了 / 打不开：幼雅 环境 --修  或双击 一键配置.bat（全自动补齐，不用懂配置）
   想系统学：先看我.txt / 文档/命令行.md / 《幼雅完全教程》
   报错看不懂：提示里会指出「是不是想写 X」，照改就行【ZY 开头是幼雅自己的错误码】
 """
@@ -1011,6 +1013,8 @@ def 命令交互():
     "--version": "版本", "-v": "版本", "--版本": "版本",
     "－v": "版本", "-V": "版本",
     "help": "帮助", "--help": "帮助", "-h": "帮助", "帮助": "帮助",
+    "环境": "环境", "配置": "环境", "自检": "环境", "env": "环境",
+    "setup": "环境", "doctor": "环境",
 }
 
 
@@ -1121,12 +1125,71 @@ def _开行缓冲(流):
         pass
 
 
+def _备好示例():
+    """保证 示例/第一个程序.zwyy 在。新手第一件事就是跑它。"""
+    路 = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                      "示例", "第一个程序.zwyy")
+    if os.path.exists(路):
+        return 路
+    稿 = (
+        '显示 "你好，我是幼雅。"\n'
+        "\n"
+        "数 = 0\n"
+        "循环 数 < 3：\n"
+        "    数 = 数 + 1\n"
+        '    显示 "第 " + 文本(数) + " 次"\n'
+        "\n"
+        "如果 数 > 2：\n"
+        '    显示 "跑完了，数正好是 3。"\n'
+    )
+    try:
+        os.makedirs(os.path.dirname(路), exist_ok=True)
+        with open(路, "w", encoding="utf-8", newline="\n") as f:
+            f.write(稿)
+    except OSError:
+        return ""
+    return 路
+
+
+def _开头引导():
+    """什么都没敲（双击 幼雅.bat 就是这种）：第一次给引导，然后直接进交互。
+
+    以前没参数就只打印一大篇帮助、然后退出——新手看一眼窗口就没了，
+    不知道该敲什么。现在改成「说三句话 + 直接给他一个能敲的地方」。
+    """
+    _备好示例()
+    标记 = os.path.join(os.path.expanduser("~"), ".幼雅_打过招呼")
+    第一次 = not os.path.exists(标记)
+    print(f"幼雅 {版本} —— 用中文写程序。")
+    if 第一次:
+        print()
+        print("  第一次用，照着这个顺序敲就行：")
+        print("    1. 例程                     看几个能直接跑的样例")
+        print("    2. 运行 示例/第一个程序.zwyy  跑一下，看看输出")
+        print("    3. 新建 我的程序              在 我的程序.zwyy 里开个空本子")
+        print()
+        print("  想看全部名字：帮助 显示      退出：敲 退出")
+        try:
+            with open(标记, "w", encoding="utf-8") as f:
+                f.write("打过招呼了，下次只提一句。删掉这个文件，引导会再来一遍。\n")
+        except OSError:
+            pass
+    else:
+        print("  敲 例程 看样例，敲 帮助 看命令，敲 退出 走人。")
+    if not (sys.stdin and getattr(sys.stdin, "isatty", lambda: False)()):
+        # 不是真终端（被脚本/管道调用）就别赖着不走
+        print()
+        print(帮助)
+        return 0
+    print()
+    return 命令交互()
+
+
 def 主(参数):
     _开行缓冲(sys.stdout)
     _开行缓冲(sys.stderr)
     if not 参数:
-        print(帮助)
-        return 0
+        return _开头引导()
     命令 = 别名.get(参数[0])
     if 命令 is None:
         路径 = 参数[0]
@@ -1147,6 +1210,9 @@ def 主(参数):
         return 0
     if 命令 == "交互":
         return 命令交互()
+    if 命令 == "环境":
+        from .环境 import 命令环境
+        return 命令环境(参数[1:])
     if 命令 == "包":
         from .包管理 import 命令包
         return 命令包(参数[1:])

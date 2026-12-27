@@ -31,6 +31,14 @@ class 监听对象:
         self.套接字 = 套接字
         self.端口 = 端口
 
+    def 关闭(self):
+        """`使用 听 = 服务.监听(9000)：` 出块时自动调。"""
+        try:
+            self.套接字.close()
+        except OSError:
+            pass
+        return None
+
     def __repr__(self):
         return f"<监听 {self.端口}>"
 
@@ -39,6 +47,14 @@ class 连接对象:
     def __init__(self, 套接字, 地址):
         self.套接字 = 套接字
         self.地址 = 地址
+
+    def 关闭(self):
+        """`使用 连 = 服务.接受(听)：` 出块时自动调。"""
+        try:
+            self.套接字.close()
+        except OSError:
+            pass
+        return None
 
     def __repr__(self):
         return f"<连接 {self.地址[0]}:{self.地址[1]}>"
@@ -52,6 +68,20 @@ class 服务对象:
         self.停标志 = threading.Event()
         self.线程 = None
         self.出错 = None
+
+    def 关闭(self):
+        """`使用 服 = 服务.后台HTTP(8080, 处理)：` 出块时自动调，
+        等价于 `服务.停(服)`：置停标志、关监听、等后台线程收尾。"""
+        停 = getattr(self, "停标志", None)
+        if 停 is not None:
+            停.set()
+        监 = getattr(self, "监听", None)
+        if 监 is not None:
+            监.关闭()
+        线 = getattr(self, "线程", None)
+        if 线 is not None and 线 is not threading.current_thread() and 线.is_alive():
+            线.join(timeout=3)
+        return None
 
     def __repr__(self):
         return f"<服务 端口{self.端口}>"
@@ -476,13 +506,8 @@ def _模块服务(I):
                 服务.出错 = e
 
     def _停服务(服务):
-        服务.停标志.set()
-        try:
-            服务.监听.套接字.close()
-        except OSError:
-            pass
-        if 服务.线程 is not None and 服务.线程 is not threading.current_thread():
-            服务.线程.join(timeout=3)
+        # 和句柄上的 `关闭（）` 是同一段逻辑，别写两份
+        服务.关闭()
 
     def HTTP(I2, 参, 标, 节点):
         _个(I2, 节点, 参, 2, 3, "HTTP")

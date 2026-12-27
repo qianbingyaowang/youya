@@ -34,6 +34,14 @@ class 窗口对象:
         self.自动行 += 1
         return 行
 
+    def 关闭(self):
+        """`使用 窗 = 界面.窗口("标题")：` 出块时自动调，等价 `界面.关闭(窗)`。"""
+        try:
+            self.根.destroy()
+        except Exception:
+            pass
+        return None
+
     def __repr__(self):
         return f"<窗口 {self.标题}>"
 

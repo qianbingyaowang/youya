@@ -46,6 +46,15 @@ class 库对象:
     def __repr__(self):
         return "<数据库>"
 
+    def 关闭(self):
+        """`使用 库 = 数据库.打开(…)：` 出块时自动调；等价 数据库.关闭(库)。"""
+        try:
+            self.连接.commit()
+        except sqlite3.Error:
+            pass
+        self.缓存.clear()
+        self.连接.close()
+
 
 def _要库(I, 节点, 对象):
     if not isinstance(对象, 库对象):

@@ -25,6 +25,97 @@ from .值 import (内置函数, 幼雅函数, 幼雅类, 实例, 模块, 缓冲,
                  类型名, 检视, 用户抛出)
 
 
+# ---------------------------------------------------------------- 文件流
+#
+# `文件` 里的静态函数（读取文件 / 写入文件）用完即走，适合小文件；
+# 要「打开 → 逐行读 → 一定关掉」这种成对的资源管理，用流对象配 `使用`：
+#
+#     使用 流 = 文件.打开读取("名单.txt")：
+#         遍历 流 中 行：
+#             显示 行
+#
+# 流对象自己不持有跨语句的文件句柄：`每个()` 第一次被调时才真读盘，
+# 读完缓存起来，所以「忘了关」也不会漏文件描述符；`关闭()` 把缓存和句柄一起放掉，
+# `使用` 块结束自动调它。
+
+class 读流对象:
+    """`文件.打开读取(路径)` 的返回值。"""
+
+    def __init__(self, 路径):
+        self.路径 = 路径
+        self.内容 = None
+        self.已关 = False
+
+    # 遍历协议：`遍历 流 中 行`
+    def 每个(self):
+        return self.行们()
+
+    def 行们(self):
+        if self.已关:
+            raise ValueError("这个文件流已经关了")
+        if self.内容 is None:
+            with open(self.路径, "r", encoding="utf-8") as f:
+                self.内容 = f.read()
+        return self.内容.splitlines()
+
+    def 全部(self):
+        if self.已关:
+            raise ValueError("这个文件流已经关了")
+        if self.内容 is None:
+            with open(self.路径, "r", encoding="utf-8") as f:
+                self.内容 = f.read()
+        return self.内容
+
+    def 行数(self):
+        return len(self.行们())
+
+    def 关闭(self):
+        self.内容 = None
+        self.已关 = True
+        return None
+
+    def __repr__(self):
+        return f"<读流 {self.路径}>"
+
+
+class 写流对象:
+    """`文件.打开写入(路径)` / `文件.打开追加(路径)` 的返回值。"""
+
+    def __init__(self, 路径, 模式):
+        self.路径 = 路径
+        self.模式 = 模式
+        self.句柄 = open(路径, 模式, encoding="utf-8", newline="\n")
+        self.已关 = False
+
+    def 写(self, 文本):
+        if self.已关:
+            raise ValueError("这个文件流已经关了")
+        self.句柄.write(str(文本))
+        return None
+
+    def 写一行(self, 文本):
+        if self.已关:
+            raise ValueError("这个文件流已经关了")
+        self.句柄.write(str(文本) + "\n")
+        return None
+
+    def 刷新(self):
+        if not self.已关:
+            self.句柄.flush()
+        return None
+
+    def 关闭(self):
+        if not self.已关:
+            try:
+                self.句柄.close()
+            finally:
+                self.已关 = True
+        return None
+
+    def __repr__(self):
+        return f"<写流 {self.路径}>"
+
+
 # ---------------------------------------------------------------- 工具
 
 def _错(I, 节点, 消息, 提示=""):
@@ -1071,10 +1162,31 @@ def _模块文件(I):
             _错(I2, 节点, f"追加失败：{e}")
         return None
 
+    def 打开读取(I2, 参, 标, 节点):
+        _个(I2, 节点, 参, 1, 1, "打开读取")
+        路径 = 参[0]
+        if not os.path.exists(路径):
+            _错(I2, 节点, f"文件不存在：{路径}",
+                "先用 `文件.存在(路径)` 探一下，或者换个路径")
+        return 读流对象(路径)
+
+    def 打开写入(I2, 参, 标, 节点):
+        _个(I2, 节点, 参, 1, 1, "打开写入")
+        try:
+            return 写流对象(参[0], "w")
+        except OSError as e:
+            _错(I2, 节点, f"写不了这个文件：{e}")
+
+    def 打开追加(I2, 参, 标, 节点):
+        _个(I2, 节点, 参, 1, 1, "打开追加")
+        try:
+            return 写流对象(参[0], "a")
+        except OSError as e:
+            _错(I2, 节点, f"追加不了这个文件：{e}")
+
     def 存在(I2, 参, 标, 节点):
         _个(I2, 节点, 参, 1, 1, "存在")
         return os.path.exists(参[0])
-
     def 删除(I2, 参, 标, 节点):
         _个(I2, 节点, 参, 1, 1, "删除")
         try:
@@ -1148,6 +1260,9 @@ def _模块文件(I):
         "读取行列表": 内置函数("读取行列表", 读取行列表),
         "写入文件": 内置函数("写入文件", 写入文件),
         "追加文件": 内置函数("追加文件", 追加文件),
+        "打开读取": 内置函数("打开读取", 打开读取),
+        "打开写入": 内置函数("打开写入", 打开写入),
+        "打开追加": 内置函数("打开追加", 打开追加),
         "存在": 内置函数("存在", 存在),
         "删除": 内置函数("删除", 删除),
         "重命名": 内置函数("重命名", 重命名),

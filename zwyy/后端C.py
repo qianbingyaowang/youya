@@ -2920,8 +2920,9 @@ class 生成器:
         if 成员名 == "开场":
             if len(参) < 2:
                 raise 后端不支持("`游戏.开场` 至少要宽和高")
-            return (f"zy_游_开场({整(0)}, {整(1)}, "
-                    f"{有文(2, '\"幼雅游戏\"')}, {有整(3, '0')})", "空")
+            标题 = 有文(2, '"幼雅游戏"')
+            return ("zy_游_开场(" + 整(0) + ", " + 整(1) + ", "
+                    + 标题 + ", " + 有整(3, "0") + ")", "空")
         if 成员名 == "宽":
             return "(int64_t)(zy_游_宽)", "整数"
         if 成员名 == "高":
@@ -3265,6 +3266,12 @@ class 生成器:
                 return f"zy_是文件({文(0)})", "布尔"
             if 成员名 == "是目录":
                 return f"zy_是目录({文(0)})", "布尔"
+            if 成员名 in ("打开读取", "打开写入", "打开追加"):
+                raise 后端不支持(
+                    f"`文件.{成员名}` 返回的是流对象（带 `关闭（）`，配 `使用` 用），"
+                    "原生版还没做这个对象",
+                    "要么用解释器跑（`幼雅.py 运行 文件.zwyy`），"
+                    "要么改用它旁边的静态函数：读取文件 / 读取行列表 / 写入文件 / 追加文件")
             if 成员名 in ("当前目录", "工作目录"):
                 return "zy_当前目录()", "文本"
             raise 后端不支持(f"`文件` 里没有 `{成员名}`")
@@ -4886,11 +4893,14 @@ def 构建(树, 文件="<未知>", 源码="", 输出=None, 调试=False,
     gcc = 找编译器()
     if gcc is None:
         提示 = {
-            "nt": "装一个 MinGW-w64，或者把 gcc.exe 放进 PATH",
+            "nt": "装一个 MinGW-w64（推荐 MSYS2，装完 pacman -S mingw-w64-ucrt-x86_64-gcc），"
+                  "然后双击工作树里的 一键配置.bat —— 它会自己把 gcc 找出来写进启动脚本，"
+                  "不用你手动配 PATH；也可以跑 幼雅 环境 --修。",
             "darwin": "终端跑 `xcode-select --install` 装上 clang",
         }.get(os.name if os.name == "nt" else
               ("darwin" if sys.platform == "darwin" else "linux"),
-              "用包管理器装 gcc：Debian/Ubuntu 上 `sudo apt install build-essential`")
+              "用包管理器装 gcc：Debian/Ubuntu 上 `sudo apt install build-essential`，"
+              "装完跑一次 幼雅 环境 --修")
         raise 后端不支持("没找到 C 编译器（cc / gcc / clang 都没有）。" + 提示)
 
     码 = 生成(树, 文件, 源码, 精确行号=精确行号)
