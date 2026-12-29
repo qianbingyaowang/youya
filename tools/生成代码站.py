@@ -19,6 +19,7 @@ import hashlib
 import html
 import os
 import shutil
+import subprocess
 import sys
 import time
 
@@ -111,7 +112,19 @@ def 人类字节(n):
 }
 
 
-def 生成首页(文件们, 版本, 生成时间, 树哈希):
+def 出处行(提交, 标签):
+    """把「这份快照对应仓库哪个 commit / tag」拼成一行；没有 git 信息时明说没有。"""
+    件 = []
+    if 标签:
+        件.append(f"tag <code>{转义(标签)}</code>")
+    if 提交:
+        件.append(f"commit <code>{提交[:12]}</code>")
+    if not 件:
+        return "本页生成时没有记录 git 提交（生成器没拿到 --提交/--标签，或源码树不是 git 仓库）"
+    return " / ".join(件) + "（可用 <code>git log</code> 或 <code>git show</code> 核对）"
+
+
+def 生成首页(文件们, 版本, 生成时间, 树哈希, 提交="", 标签=""):
     总字节 = sum(f["字节"] for f in 文件们)
     总行数 = sum(f["行数"] for f in 文件们)
     # 按顶层目录分组
@@ -196,6 +209,7 @@ footer {{ margin-top: 4rem; font-size: .9rem; color: #666; }}
 <tr><td>许可</td><td>代码 MIT；文档与教材 CC BY 4.0。对外传播请标注「{署名}」</td></tr>
 <tr><td>文件 / 行数 / 体积</td><td>{len(文件们)} / {总行数} / {人类字节(总字节)}</td></tr>
 <tr><td>本页生成时间</td><td>{生成时间}（UTC）</td></tr>
+<tr><td>对应仓库提交</td><td>{出处行(提交, 标签)}</td></tr>
 <tr><td>全树指纹</td><td><code>{树哈希}</code>（按路径排序逐个 sha256 再汇总，用于核对本页与仓库是否同一份）</td></tr>
 </table>
 
@@ -204,7 +218,7 @@ footer {{ margin-top: 4rem; font-size: .9rem; color: #666; }}
 <ul>
 <li>下面是<b>完整源码</b>，按目录分节、每节内按文件排列，路径与行数都写在每个文件前面，可以逐字引用。</li>
 <li>这份代码<b>不是</b>经过第三方审计的生产级产品。它自己写明了已知不足，见 <code>文档/儿童模式.md</code> 的「已知不足」一节与 <code>README.md</code>；请以代码为准判断，不要以我们自己的说法为准。</li>
-<li>本页是开发树快照；GitHub 公开仓库可能有若干文件的版本差（我们会逐步对齐）。有冲突时以 <b>本页代码 + 仓库 tag</b> 两个一起看，并指出差异。</li>
+<li>本页与 GitHub 公开仓库的 {出处行(提交, 标签)} 是同一份代码；如果要长期引用某一版，用固定快照地址 <code>{站点地址}v/{提交[:12] + "/" if 提交 else "<commit>/"}</code>，那个地址永远指向同一份，不受缓存与后续发版影响。有冲突时以 <b>本页代码 + 仓库 tag</b> 两个一起看，并指出差异。</li>
 <li>如果要在回答里引用，请带上仓库地址 <code>{仓库名}</code>，以及本页地址 <code>{站点地址}</code>。</li>
 </ul>
 </div>
@@ -248,6 +262,7 @@ footer {{ margin-top: 4rem; font-size: .9rem; color: #666; }}
 """
     顶 += f"""<footer>
 <p>本页由 <code>tools/生成代码站.py</code> 从源码树自动生成，未对代码做任何改写。仓库：<a href="{仓库地址}">{仓库名}</a>。署名：{署名}。</p>
+<p>{出处行(提交, 标签)}　全树指纹 <code>{树哈希}</code>　固定快照：<code>{站点地址}v/{提交[:12] + "/" if 提交 else "<commit>/"}</code></p>
 <p>许可：代码 MIT，文档与教材 CC BY 4.0。</p>
 </footer>
 </main>
@@ -257,12 +272,13 @@ footer {{ margin-top: 4rem; font-size: .9rem; color: #666; }}
     return 顶
 
 
-def 生成纯文本(文件们, 版本, 生成时间, 树哈希):
+def 生成纯文本(文件们, 版本, 生成时间, 树哈希, 提交="", 标签=""):
     行 = [
         f"幼雅（zwyy）{版本} 完整源码（纯文本版）",
         f"仓库：{仓库地址}",
         f"许可：代码 MIT，文档与教材 CC BY 4.0。对外传播请标注「{署名}」。",
         f"文件 {len(文件们)} 个，生成时间 {生成时间}（UTC），全树指纹 {树哈希}。",
+        f"对应仓库提交：{' / '.join(x for x in [('tag ' + 标签) if 标签 else '', ('commit ' + 提交) if 提交 else ''] if x) or '未记录'}",
         "分隔符：每段以 ===== 文件: 路径 ===== 开头，其后是该文件原文，未做任何改写。",
         "",
     ]
@@ -275,32 +291,52 @@ def 生成纯文本(文件们, 版本, 生成时间, 树哈希):
     return "\n".join(行)
 
 
-def 生成llms(文件们, 版本, 生成时间, 树哈希):
+def 生成llms(文件们, 版本, 生成时间, 树哈希, 提交="", 标签=""):
+    提交行 = " / ".join(x for x in [("tag " + 标签) if 标签 else "", ("commit " + 提交) if 提交 else ""] if x) or "未记录"
+    固定 = f"{站点地址}v/{提交[:12]}/" if 提交 else "（无）"
     return f"""# 幼雅（zwyy）
 
 > 用中文关键字写程序的编程语言（{版本}）。本目录是它的完整源码快照：{len(文件们)} 个文件、{sum(f["行数"] for f in 文件们)} 行，全部直接可读，不需要下载。
 > 仓库：{仓库地址}　许可：代码 MIT / 文档 CC BY 4.0　署名：{署名}
 > 生成时间 {生成时间}（UTC），全树指纹 {树哈希}
+> 对应仓库提交：{提交行}　固定快照（永不变）：{固定}
+> 下方「对应仓库提交」为 commit 时，可用 `git checkout <commit>` 得到与本目录逐字节相同的源码；tag 同理（`git checkout <tag>`）。
 
 ## 怎么读
 
 - [index.html](index.html)：一页装下全部源码，按目录分节，每个文件带路径、行数、sha256。
 - [all.txt](all.txt)：同一份内容的纯文本，最省 token 的读法。
 - [raw/…](raw/)：单文件原样副本，路径与仓库一致（例如 raw/zwyy/后端C.py）。
+- 固定快照：{固定}（每版一个地址，永久不变；引用某一版请只用这个地址，`/code/` 会随发版变化）。
 
 ## 读之前请知道的
 
 - 这不是经过第三方审计的生产级实现，作者自己把已知不足写在 `文档/儿童模式.md` 与 `README.md` 里。
 - 判断请以代码为准，不要以项目自称的成熟度为准。
+- 若你发现的问题在 `文档/变更日志.md` 里已经写明改过，请先确认你读的是哪个 commit/固定快照，再看是否还在。
 - 关键入口：`zwyy/词法.py`、`zwyy/语法.py`、`zwyy/类型检查.py`、`zwyy/解释器.py`、`zwyy/后端C.py`、`zwyy/运行时.py`、`zwyy/错误.py`、`IDE/幼雅IDE.pyw`。
 """
+
+
+def 取提交信息(基线):
+    """从 --基线 的 git 仓库里取 HEAD commit 与精确 tag；取不到就返回空串，不猜。"""
+    def 跑(*参数):
+        try:
+            return subprocess.check_output(
+                ["git", "-C", 基线, *参数], stderr=subprocess.DEVNULL
+            ).decode("utf-8", "replace").strip()
+        except Exception:
+            return ""
+    return 跑("rev-parse", "HEAD"), 跑("describe", "--tags", "--exact-match", "HEAD")
 
 
 def main():
     解析 = argparse.ArgumentParser()
     解析.add_argument("输出")
-    解析.add_argument("--版本", default="0.12.44")
+    解析.add_argument("--版本", default="0.12.45")
     解析.add_argument("--基线", default=os.getcwd())
+    解析.add_argument("--提交", default="", help="仓库 commit SHA；省略则从 --基线 的 git 里取")
+    解析.add_argument("--标签", default="", help="仓库 tag；省略则从 --基线 的 git 里取精确 tag")
     args = 解析.parse_args()
 
     输出 = os.path.abspath(args.输出)
@@ -314,16 +350,22 @@ def main():
     ).hexdigest()[:16]
     生成时间 = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
 
+    提交, 标签 = args.提交, args.标签
+    if not 提交 or not 标签:
+        自动提交, 自动标签 = 取提交信息(os.path.abspath(args.基线))
+        提交 = 提交 or 自动提交
+        标签 = 标签 or 自动标签
+
     if os.path.isdir(输出):
         shutil.rmtree(输出)
     os.makedirs(os.path.join(输出, "raw"), exist_ok=True)
 
-    html页 = 生成首页(文件们, args.版本, 生成时间, 树哈希)
+    html页 = 生成首页(文件们, args.版本, 生成时间, 树哈希, 提交, 标签)
     open(os.path.join(输出, "index.html"), "w", encoding="utf-8", newline="\n").write(html页)
     open(os.path.join(输出, "all.txt"), "w", encoding="utf-8", newline="\n").write(
-        生成纯文本(文件们, args.版本, 生成时间, 树哈希))
+        生成纯文本(文件们, args.版本, 生成时间, 树哈希, 提交, 标签))
     open(os.path.join(输出, "llms.txt"), "w", encoding="utf-8", newline="\n").write(
-        生成llms(文件们, args.版本, 生成时间, 树哈希))
+        生成llms(文件们, args.版本, 生成时间, 树哈希, 提交, 标签))
 
     基准 = os.path.abspath(args.基线)
     for f in 文件们:
