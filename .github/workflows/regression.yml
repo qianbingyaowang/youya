@@ -10,12 +10,18 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   PYTHONUTF8: "1"
   PYTHONIOENCODING: utf-8
 
 jobs:
-  回归:
+  # job 的键名（这里）只能用 ASCII：字母、数字、- 和 _。
+  # 原来写成中文「回归」，GitHub 解析出 0 个 job，运行直接 fail、日志里只有 no jobs were run。
+  # 显示名仍可中文，见下面的 name。
+  regression:
     name: 回归（${{ matrix.os }}）
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
