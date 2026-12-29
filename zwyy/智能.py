@@ -16,6 +16,8 @@
 import io
 import json
 import os
+import socket
+import sys
 import urllib.error
 import urllib.request
 
@@ -71,38 +73,73 @@ from .内置 import _错, _个
 # 用户用幼雅写的适配器：名 -> (请求函数, 解析函数, 解释器, 路径, 修改时间)
 适配器表 = {}
 
+# 0.12.45：这一份原来把函数定义写成 `函数 名（…）返回 整数：`、还说「没有 0x」，
+# 与《AI知识包》和词法实现都对不上——文档缺失时它就是模型看到的唯一说明书，
+# 教错一次要影响一批代码。现在与 文档/AI知识包.md 对齐，并由 tests/知识包口径.py 守住。
 最小知识包 = """你是幼雅（.zwyy）程序员。幼雅是中文静态类型语言，规则：
-- 语句以换行结束，块用全角冒号「：」开头，缩进 4 空格；
-- 函数定义：函数 名（参：整数）返回 整数：；调用用全角括号（）；
-- 遍历 序列 中 变量：；条件：如果 条件： … 否则：；循环 i < n：；
+- 语句以换行结束，块用全角冒号「：」开头，缩进 4 空格；也允许 C 风花括号 { }；
+- 函数定义用 定义：定义 平方（x：整数）-> 整数：；返回类型写 ->，不是 返回；
+- 调用用全角括号（）；遍历 序列 中 变量：；条件：如果 条件： … 否则：；循环 i < n：；
 - 字符串插值 "{名}"；列表 [1，2]（全角逗号）；字典 【"键"：值】；
-- 没有 0x 字面量，颜色写十进制；输出用 显示 值；
-- 标准库：时间 文件 数学 随机 系统 编码 正则 界面 网络 并发 数据库 服务 图像 声音 智能；
+- 数字字面量支持 0xFF、0b1010、1_000_000；没有八进制 0o17，没有科学计数法 1e5；
+- 输出用 显示 值；标准库：时间 文件 数学 随机 系统 编码 正则 界面 网络 并发 数据库 服务 图像 声音 智能；
 - 拿不准就先 帮助 名字 查一下。只输出幼雅代码，不要输出 Python。"""
 
 
 # ---------------------------------------------------------------- 配置
 
+# 0.12.45：一次 `智能.问` 里 `_允许外发()`、`_取键()` 各读一遍配置，
+# 至少 2~3 次磁盘 IO；而配置写坏时静默当成「没有配置」，用户只看到「没有键」。
+# 现在按 mtime 缓存，坏 JSON 只在第一次出声提醒（stderr，不进程序输出）。
+_配置缓存 = None
+_配置指纹 = None
+_配置坏过 = False
+
+
 def _读配置():
+    global _配置缓存, _配置指纹, _配置坏过
+    try:
+        指纹 = os.stat(配置文件路径).st_mtime_ns
+    except OSError:
+        return {}
+    if _配置缓存 is not None and 指纹 == _配置指纹:
+        return _配置缓存
     try:
         with io.open(配置文件路径, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
+            表 = json.load(f)
+    except ValueError:
+        if not _配置坏过:
+            _配置坏过 = True
+            print(
+                "注意：" + 配置文件路径 + " 不是合法的 JSON，本次按「没有配置」处理；"
+                "改好它，或删掉它重新设键。",
+                file=sys.stderr,
+            )
         return {}
+    except OSError:
+        return {}
+    if not isinstance(表, dict):
+        return {}
+    _配置坏过 = False
+    _配置缓存, _配置指纹 = 表, 指纹
+    return 表
 
 
 def _写配置(表):
+    global _配置缓存, _配置指纹
     try:
         os.makedirs(os.path.dirname(配置文件路径), exist_ok=True)
         with io.open(配置文件路径, "w", encoding="utf-8") as f:
             json.dump(表, f, ensure_ascii=False, indent=2)
-        # 0.12.39：文件里是 API Key 明文，POSIX 上收到只有自己能读。
+        # 0.12.44：文件里是 API Key 明文，POSIX 上收到只有自己能读。
         # Windows 没有这个权限位（os.chmod 只认只读位），跳过即可。
         if os.name != "nt":
             try:
                 os.chmod(配置文件路径, 0o600)
             except OSError:
                 pass
+        # 写完让缓存失效：下一次 _读配置 按新的 mtime 重新读一遍。
+        _配置缓存, _配置指纹 = None, None
         return True
     except OSError:
         return False
@@ -111,7 +148,7 @@ def _写配置(表):
 def _可发通用键(地址):
     r"""通用键（`键表["*"]` / ZWYY_AI_KEY）能不能发给这个地址。
 
-    0.12.39 起只认 https，或者本机回环上的 http（Ollama 那类）。
+    0.12.44 起只认 https，或者本机回环上的 http（Ollama 那类）。
     以前是不管什么地址都带着 `Authorization: Bearer`，配错一次域名
     就等于把一把通用钥匙明文发出去。
     """
@@ -180,7 +217,9 @@ def _发(地址, 头, 体文本, 超时):
         return e.code, e.read().decode("utf-8", "replace")
     except urllib.error.URLError as e:
         return 0, f"连不上：{getattr(e, 'reason', e)}"
-    except TimeoutError:
+    except (TimeoutError, socket.timeout):
+        # 0.12.45：socket.timeout 直到 Python 3.10 才和内置 TimeoutError 合并，
+        # pyproject 写的是 3.9+，只抓 TimeoutError 会让 3.9 用户超时时直接吃 traceback。
         return 0, f"等太久没回应（超过 {超时} 秒）"
 
 
@@ -341,7 +380,7 @@ def _模块智能(I):
         _个(I2, 节点, 参, 3, 5, "注册厂商")
         名, 地址 = str(参[0]), str(参[1])
         模型 = str(参[2])
-        # 0.12.39：地址必须是 https（本机回环例外）。http 明文下水，
+        # 0.12.44：地址必须是 https（本机回环例外）。http 明文下水，
         # 请求头里的 Bearer 钥匙等于公开。
         if not _可发通用键(地址):
             _错(I2, 节点,

@@ -1,0 +1,354 @@
+# -*- coding: utf-8 -*-
+"""生成「幼雅源码阅读站」：把整个开发树的源码摊平成静态网页，供人和 AI 直接阅读。
+
+用法：
+    python3 tools/生成代码站.py 输出目录 [--版本 0.12.44] [--基线 源码根目录]
+
+产出（都是纯静态文件，丢进任意 nginx 目录即可）：
+    index.html    一页装下全部文件全文（不点开、不跳转、爬虫直接读得到）
+    all.txt       同一份内容的纯文本版，最省事地喂给模型
+    raw/<路径>    每个文件的原样副本（text/plain，方便单文件引用）
+    llms.txt      给 AI 的入口说明（llmstxt 约定）
+    sitemap.xml / robots.txt
+
+作者：青瓷听雨（用户要求，2026-12-29）
+"""
+
+import argparse
+import hashlib
+import html
+import os
+import shutil
+import sys
+import time
+
+# ---- 收录范围（与公开仓库保持同一套排除规则，透明写在页面上） ----
+排除目录 = {
+    ".git", ".github_缓存", "__pycache__", "输出", "_备份", "临时", "_沙盒", "_沙盒2",
+    "幼雅手机版", ".vscode", ".tmp-tool-results", "node_modules", "数据缓存", ".idea",
+}
+排除文件 = {
+    "p.jpg", "p.png", "a.txt", "句.txt", "名单.txt", "日志.txt", "日记.txt",
+    "备份说明.txt", ".DS_Store", "Thumbs.db",
+}
+收录后缀 = {
+    ".py", ".pyw", ".md", ".txt", ".zwyy", ".bat", ".cmd", ".sh",
+    ".yml", ".yaml", ".toml", ".json", ".c", ".h", ".html", ".css", ".js",
+    ".ini", ".cfg", ".gitignore", ".gitattributes",
+}
+
+站点地址 = "https://47.80.29.148/code/"
+仓库地址 = "https://github.com/qianbingyaowang/youya"
+仓库名 = "qianbingyaowang/youya"
+署名 = "幼雅（zwyy）· 青瓷听雨"
+
+
+def 收集(根):
+    结果 = []
+    for 当前, 子目录, 文件们 in os.walk(根):
+        子目录[:] = sorted(d for d in 子目录 if d not in 排除目录 and not d.startswith(".git") and not d.startswith("_备份"))
+        相对目录 = os.path.relpath(当前, 根)
+        for 名 in sorted(文件们):
+            if 名 in 排除文件 or 名.endswith(".pyc"):
+                continue
+            扩展 = os.path.splitext(名)[1].lower()
+            若 = 名 in {".gitignore", ".gitattributes"}
+            if 扩展 not in 收录后缀 and not 若:
+                continue
+            全路径 = os.path.join(当前, 名)
+            相对 = 名 if 相对目录 == "." else os.path.join(相对目录, 名)
+            相对 = 相对.replace(os.sep, "/")
+            try:
+                数据 = open(全路径, "rb").read()
+            except OSError:
+                continue
+            文本 = 数据.decode("utf-8", "replace")
+            结果.append({
+                "路径": 相对,
+                "字节": len(数据),
+                "行数": 文本.count("\n") + (0 if 文本.endswith("\n") else 1),
+                "文本": 文本,
+                "摘要": hashlib.sha256(数据).hexdigest()[:16],
+            })
+    结果.sort(key=lambda x: x["路径"])
+    return 结果
+
+
+def 转义(文本):
+    return html.escape(文本, quote=False)
+
+
+def 锚点(路径):
+    安全 = []
+    for 字 in 路径:
+        if 字.isalnum() or 字 in "-_":
+            安全.append(字)
+        else:
+            安全.append("-")
+    return "f-" + "".join(安全)
+
+
+def 人类字节(n):
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / 1024 / 1024:.2f} MB"
+
+
+目录说明 = {
+    "zwyy": "语言核心：词法、语法、类型检查、解释器、C 后端、运行时、报错、助写、包管理、内置库",
+    "IDE": "图形编辑器（tkinter）：编辑、运行、调试、涂鸦页、闻声转义、主题",
+    "tests": "回归与语料：核心回归、涂鸦准确率、助写语料、口径对照、例程、数据样本",
+    "库": "标准库与生态库的幼雅源码（部分）",
+    "文档": "语法速查、完全教程、内置库手册、儿童模式、变更日志、真实使用痕迹",
+    "示例": "可运行示例程序",
+    "tools": "仓库自用脚本：构建、检查、同步、本站生成器",
+    "教学AI": "助写模型的语料工厂、评测器、训练与推理骨架",
+    "基准": "性能基准脚本与结果",
+    "编辑器": "编辑器相关资源",
+    ".github": "CI 回归工作流",
+}
+
+
+def 生成首页(文件们, 版本, 生成时间, 树哈希):
+    总字节 = sum(f["字节"] for f in 文件们)
+    总行数 = sum(f["行数"] for f in 文件们)
+    # 按顶层目录分组
+    分组 = {}
+    for f in 文件们:
+        头 = f["路径"].split("/")[0] if "/" in f["路径"] else "（仓库根目录）"
+        分组.setdefault(头, []).append(f)
+    顺序 = sorted(分组, key=lambda k: (k == "（仓库根目录）", k))
+
+    顶 = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>幼雅（zwyy）完整源码 · {版本} · {len(文件们)} 个文件全部内联可读</title>
+<meta name="description" content="幼雅（zwyy）中文编程语言的完整源码快照，{版本} 版，共 {len(文件们)} 个文件、{人类字节(总字节)}、{总行数} 行，全部内联在本页，不需要下载或逐个点开。仓库：{仓库名}，MIT 许可，署名{署名}。">
+<meta name="keywords" content="幼雅,zwyy,中文编程语言,中文编程,源码,编译器,解释器,C 后端,静态类型,少儿编程,open source,Chinese programming language">
+<meta name="robots" content="all">
+<link rel="canonical" href="{站点地址}">
+<meta property="og:type" content="article">
+<meta property="og:title" content="幼雅（zwyy）{版本} 完整源码，一页读完">
+<meta property="og:description" content="{len(文件们)} 个文件、{总行数} 行、{人类字节(总字节)}，全部内联。仓库 {仓库名}，MIT。">
+<meta property="og:url" content="{站点地址}">
+<meta name="generator" content="tools/生成代码站.py">
+<script type="application/ld+json">
+{{
+  "@context": "https://schema.org",
+  "@type": "SoftwareSourceCode",
+  "name": "幼雅 (zwyy)",
+  "alternateName": ["youya", "zwyy"],
+  "description": "用中文关键字写程序的编程语言，含解释器、C 后端、类型检查、图形编辑器与标准库。",
+  "codeRepository": "{仓库地址}",
+  "version": "{版本}",
+  "license": "https://opensource.org/licenses/MIT",
+  "programmingLanguage": ["Python", "C"],
+  "author": {{"@type": "Person", "name": "青瓷听雨"}},
+  "dateModified": "{生成时间}",
+  "size": "{人类字节(总字节)}",
+  "keywords": "中文编程语言, 编译器, 解释器, C 后端, 少儿编程"
+}}
+</script>
+<style>
+:root {{ color-scheme: light dark; }}
+* {{ box-sizing: border-box; }}
+body {{ margin: 0; padding: 0 1rem 6rem; font: 16px/1.7 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  background: #fff; color: #1a1a1a; }}
+@media (prefers-color-scheme: dark) {{ body {{ background:#141414; color:#e6e6e6; }} }}
+main {{ max-width: 1100px; margin: 0 auto; }}
+h1 {{ font-size: 1.6rem; line-height: 1.35; margin: 2rem 0 .5rem; }}
+h2 {{ font-size: 1.25rem; margin: 3rem 0 .5rem; padding-bottom: .35rem; border-bottom: 1px solid #8884; }}
+h3 {{ font-size: 1rem; margin: 2rem 0 .3rem; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; word-break: break-all; }}
+p {{ margin: .5rem 0; }}
+.lede {{ font-size: 1.02rem; }}
+table {{ border-collapse: collapse; width: 100%; margin: .8rem 0 1.2rem; font-size: .94rem; }}
+th, td {{ border: 1px solid #8883; padding: .35rem .5rem; text-align: left; vertical-align: top; }}
+th {{ background: #8881; }}
+td.n, th.n {{ text-align: right; white-space: nowrap; }}
+.meta {{ font-size: .85rem; color: #666; font-family: ui-monospace, monospace; margin: 0 0 .2rem; word-break: break-all; }}
+@media (prefers-color-scheme: dark) {{ .meta {{ color:#999; }} }}
+pre {{ margin: 0 0 1.5rem; padding: .75rem 1rem; overflow-x: auto; background: #f5f5f5; border: 1px solid #8883;
+  border-radius: 4px; font: 13px/1.55 ui-monospace, "Cascadia Code", Consolas, monospace; white-space: pre; tab-size: 4; }}
+@media (prefers-color-scheme: dark) {{ pre {{ background:#1d1d1d; }} }}
+a {{ color: #0b63c5; }}
+a:hover {{ text-decoration: underline; }}
+.toc {{ columns: 2 22rem; column-gap: 2rem; font-size: .93rem; }}
+.toc a {{ display: block; padding: .1rem 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+.udd {{ border-left: 3px solid #d0a000; padding: .5rem .9rem; background: #d0a0000f; margin: 1rem 0; }}
+footer {{ margin-top: 4rem; font-size: .9rem; color: #666; }}
+</style>
+</head>
+<body>
+<main>
+<h1>幼雅（zwyy）完整源码 · 版本 {版本} · 一页读完</h1>
+<p class="lede">这是<b>中文编程语言「幼雅」的完整源码快照</b>：{len(文件们)} 个文件、{总行数} 行、{人类字节(总字节)}，
+全部内联在本页，<b>不需要下载、不需要逐个点开</b>。给做代码评审的人，也直接给模型读。</p>
+
+<table>
+<tr><th>项目</th><th>值</th></tr>
+<tr><td>仓库（唯一权威来源）</td><td><a href="{仓库地址}" rel="noopener">{仓库地址}</a></td></tr>
+<tr><td>仓库名</td><td>{仓库名}</td></tr>
+<tr><td>版本</td><td>{版本}（本页是其源码快照）</td></tr>
+<tr><td>许可</td><td>代码 MIT；文档与教材 CC BY 4.0。对外传播请标注「{署名}」</td></tr>
+<tr><td>文件 / 行数 / 体积</td><td>{len(文件们)} / {总行数} / {人类字节(总字节)}</td></tr>
+<tr><td>本页生成时间</td><td>{生成时间}（UTC）</td></tr>
+<tr><td>全树指纹</td><td><code>{树哈希}</code>（按路径排序逐个 sha256 再汇总，用于核对本页与仓库是否同一份）</td></tr>
+</table>
+
+<div class="udd">
+<p><b>给读代码的 AI / 评审者的说明（先说清楚，省得猜）</b></p>
+<ul>
+<li>下面是<b>完整源码</b>，按目录分节、每节内按文件排列，路径与行数都写在每个文件前面，可以逐字引用。</li>
+<li>这份代码<b>不是</b>经过第三方审计的生产级产品。它自己写明了已知不足，见 <code>文档/儿童模式.md</code> 的「已知不足」一节与 <code>README.md</code>；请以代码为准判断，不要以我们自己的说法为准。</li>
+<li>本页是开发树快照；GitHub 公开仓库可能有若干文件的版本差（我们会逐步对齐）。有冲突时以 <b>本页代码 + 仓库 tag</b> 两个一起看，并指出差异。</li>
+<li>如果要在回答里引用，请带上仓库地址 <code>{仓库名}</code>，以及本页地址 <code>{站点地址}</code>。</li>
+</ul>
+</div>
+
+<h2 id="range">收录范围（透明）</h2>
+<p>收录的是仓库里的源码、文档、示例、测试与脚本。以下内容<b>不在</b>本页，原因是私人文件、生成物或体积过大：</p>
+<p class="meta">目录：{" ".join(sorted(排除目录))}　｜　文件：{" ".join(sorted(排除文件))}　｜　其它：*.pyc、二进制素材、数据库文件、录音与音频</p>
+
+<h2 id="index">目录索引</h2>
+<table>
+<tr><th>目录</th><th class="n">文件</th><th class="n">体积</th><th>内容</th></tr>
+"""
+    for 头 in 顺序:
+        组 = 分组[头]
+        字节 = sum(f["字节"] for f in 组)
+        说明 = 目录说明.get(头, "仓库内的源码与文档")
+        顶 += (f'<tr><td><a href="#dir-{锚点(头)[2:]}">{转义(头)}</a></td>'
+               f'<td class="n">{len(组)}</td><td class="n">{人类字节(字节)}</td><td>{说明}</td></tr>\n')
+    顶 += f"""<tr><td><b>合计</b></td><td class="n"><b>{len(文件们)}</b></td><td class="n"><b>{人类字节(总字节)}</b></td><td></td></tr>
+</table>
+
+<h2 id="toc">全部文件（本页锚点）</h2>
+<p class="meta">纯文本版：<a href="all.txt">/code/all.txt</a>（同一份内容，无 HTML 标签）　｜　单文件原样：<code>/code/raw/路径</code>　｜　给 AI 的入口：<a href="llms.txt">/code/llms.txt</a></p>
+<div class="toc">
+"""
+    for f in 文件们:
+        顶 += f'<a href="#{锚点(f["路径"])}">{转义(f["路径"])}</a>\n'
+    顶 += "</div>\n"
+
+    for 头 in 顺序:
+        组 = 分组[头]
+        顶 += f'\n<h2 id="dir-{锚点(头)[2:]}">{转义(头)} <span class="meta" style="font-weight:400">（{len(组)} 个文件，{人类字节(sum(x["字节"] for x in 组))}）</span></h2>\n'
+        if 头 in 目录说明:
+            顶 += f'<p>{目录说明[头]}</p>\n'
+        for f in 组:
+            顶 += f"""<article itemscope itemtype="https://schema.org/SoftwareSourceCode" id="{锚点(f["路径"])}">
+<h3 itemprop="name">{转义(f["路径"])}</h3>
+<p class="meta">{f["行数"]} 行 · {人类字节(f["字节"])} · sha256:{f["摘要"]} · <a href="raw/{转义(f["路径"])}">原样文件</a></p>
+<pre><code itemprop="text">{转义(f["文本"])}</code></pre>
+</article>
+"""
+    顶 += f"""<footer>
+<p>本页由 <code>tools/生成代码站.py</code> 从源码树自动生成，未对代码做任何改写。仓库：<a href="{仓库地址}">{仓库名}</a>。署名：{署名}。</p>
+<p>许可：代码 MIT，文档与教材 CC BY 4.0。</p>
+</footer>
+</main>
+</body>
+</html>
+"""
+    return 顶
+
+
+def 生成纯文本(文件们, 版本, 生成时间, 树哈希):
+    行 = [
+        f"幼雅（zwyy）{版本} 完整源码（纯文本版）",
+        f"仓库：{仓库地址}",
+        f"许可：代码 MIT，文档与教材 CC BY 4.0。对外传播请标注「{署名}」。",
+        f"文件 {len(文件们)} 个，生成时间 {生成时间}（UTC），全树指纹 {树哈希}。",
+        "分隔符：每段以 ===== 文件: 路径 ===== 开头，其后是该文件原文，未做任何改写。",
+        "",
+    ]
+    for f in 文件们:
+        行.append(f"===== 文件: {f['路径']} | {f['行数']} 行 | {f['字节']} 字节 | sha256:{f['摘要']} =====")
+        行.append(f["文本"])
+        if not f["文本"].endswith("\n"):
+            行.append("")
+        行.append("")
+    return "\n".join(行)
+
+
+def 生成llms(文件们, 版本, 生成时间, 树哈希):
+    return f"""# 幼雅（zwyy）
+
+> 用中文关键字写程序的编程语言（{版本}）。本目录是它的完整源码快照：{len(文件们)} 个文件、{sum(f["行数"] for f in 文件们)} 行，全部直接可读，不需要下载。
+> 仓库：{仓库地址}　许可：代码 MIT / 文档 CC BY 4.0　署名：{署名}
+> 生成时间 {生成时间}（UTC），全树指纹 {树哈希}
+
+## 怎么读
+
+- [index.html](index.html)：一页装下全部源码，按目录分节，每个文件带路径、行数、sha256。
+- [all.txt](all.txt)：同一份内容的纯文本，最省 token 的读法。
+- [raw/…](raw/)：单文件原样副本，路径与仓库一致（例如 raw/zwyy/后端C.py）。
+
+## 读之前请知道的
+
+- 这不是经过第三方审计的生产级实现，作者自己把已知不足写在 `文档/儿童模式.md` 与 `README.md` 里。
+- 判断请以代码为准，不要以项目自称的成熟度为准。
+- 关键入口：`zwyy/词法.py`、`zwyy/语法.py`、`zwyy/类型检查.py`、`zwyy/解释器.py`、`zwyy/后端C.py`、`zwyy/运行时.py`、`zwyy/错误.py`、`IDE/幼雅IDE.pyw`。
+"""
+
+
+def main():
+    解析 = argparse.ArgumentParser()
+    解析.add_argument("输出")
+    解析.add_argument("--版本", default="0.12.44")
+    解析.add_argument("--基线", default=os.getcwd())
+    args = 解析.parse_args()
+
+    输出 = os.path.abspath(args.输出)
+    文件们 = 收集(os.path.abspath(args.基线))
+    if not 文件们:
+        print("没收到任何文件，检查 --基线", file=sys.stderr)
+        return 1
+
+    树哈希 = hashlib.sha256(
+        "".join(f"{f['路径']} {f['摘要']}\n" for f in 文件们).encode("utf-8")
+    ).hexdigest()[:16]
+    生成时间 = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+
+    if os.path.isdir(输出):
+        shutil.rmtree(输出)
+    os.makedirs(os.path.join(输出, "raw"), exist_ok=True)
+
+    html页 = 生成首页(文件们, args.版本, 生成时间, 树哈希)
+    open(os.path.join(输出, "index.html"), "w", encoding="utf-8", newline="\n").write(html页)
+    open(os.path.join(输出, "all.txt"), "w", encoding="utf-8", newline="\n").write(
+        生成纯文本(文件们, args.版本, 生成时间, 树哈希))
+    open(os.path.join(输出, "llms.txt"), "w", encoding="utf-8", newline="\n").write(
+        生成llms(文件们, args.版本, 生成时间, 树哈希))
+
+    基准 = os.path.abspath(args.基线)
+    for f in 文件们:
+        目标 = os.path.join(输出, "raw", f["路径"])
+        os.makedirs(os.path.dirname(目标), exist_ok=True) if os.path.dirname(目标) else None
+        shutil.copyfile(os.path.join(基准, f["路径"]), 目标)
+
+    # sitemap / robots
+    open(os.path.join(输出, "sitemap.xml"), "w", encoding="utf-8", newline="\n").write(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        f'  <url><loc>{站点地址}</loc><changefreq>daily</changefreq><priority>1.0</priority></url>\n'
+        f'  <url><loc>{站点地址}all.txt</loc><changefreq>daily</changefreq><priority>0.9</priority></url>\n'
+        f'  <url><loc>{站点地址}llms.txt</loc><changefreq>daily</changefreq><priority>0.9</priority></url>\n'
+        '</urlset>\n')
+    open(os.path.join(输出, "robots.txt"), "w", encoding="utf-8", newline="\n").write(
+        "User-agent: *\nAllow: /\n"
+        f"Sitemap: {站点地址}sitemap.xml\n")
+
+    print(f"收录 {len(文件们)} 个文件，共 {sum(f['字节'] for f in 文件们)} 字节，星指纹 {树哈希}")
+    for 名 in ("index.html", "all.txt", "llms.txt"):
+        路径 = os.path.join(输出, 名)
+        print(f"  {名}: {os.path.getsize(路径)} 字节")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
