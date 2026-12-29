@@ -1,0 +1,64 @@
+name: 回归
+
+# 为什么有这个文件：README 里写的「回归多少条 / 帮助示例多少条」不能只是一句话。
+# 每次推送都让 GitHub 的机器在 Ubuntu 和 Windows 上重跑一遍，谁都能点开看日志。
+# 跑不动的用例不许改成「跳过」来凑绿：跳过必须写明原因（要窗口 / 要联网 / 要人敲键盘）。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  回归:
+    name: 回归（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 装 C 编译器（Windows）
+        if: runner.os == 'Windows'
+        run: choco install mingw --no-progress -y
+
+      - name: 环境自检（Python / gcc / 版本）
+        shell: bash
+        run: |
+          python --version
+          python -c "import sys; sys.path.insert(0, '.'); from zwyy import 版本; print('幼雅', 版本)"
+          gcc --version | head -1
+          python 幼雅.py 环境 || true
+
+      - name: 主回归（解释器 + C 后端 + 帮助）
+        run: python tests/跑测试.py
+
+      - name: 帮助示例（每条 帮助 里的示例真跑）
+        run: python tests/检查帮助示例.py
+
+      - name: 帮助输出对照（示例注释 vs 真输出）
+        run: python tests/对照帮助输出.py
+
+      - name: 文档里提到的 API 是否真实存在
+        run: python tools/检查文档API.py
+
+      - name: 库成熟度是否登记齐
+        run: python tools/生成成熟度表.py --查
+
+      - name: 教程代码
+        run: python tools/检查教程示例.py
+
+      - name: 语法速查示例
+        run: python tools/检查速查示例.py

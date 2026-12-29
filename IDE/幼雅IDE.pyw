@@ -33,6 +33,59 @@ def _幼雅命令(*参数):
     return [sys.executable, "-u", 启动器, *参数]
 
 
+def _词字符(字):
+    return bool(re.match(r"[0-9A-Za-z_\u4e00-\u9fff]", 字 or " "))
+
+
+def _逐字命中(文, 词, 区分大小写=True, 全词=False):
+    """普通查找：返回所有命中起点（偏移）。全词=前后都得是词边界，abc 不匹配 abcd。"""
+    if not 词:
+        return []
+    针 = 词 if 区分大小写 else 词.lower()
+    料 = 文 if 区分大小写 else 文.lower()
+    出, 起 = [], 0
+    while True:
+        偏 = 料.find(针, 起)
+        if 偏 < 0:
+            return 出
+        if 全词:
+            前 = 文[偏 - 1] if 偏 > 0 else ""
+            后 = 文[偏 + len(词)] if 偏 + len(词) < len(文) else ""
+            if _词字符(前) or _词字符(后):
+                起 = 偏 + 1
+                continue
+        出.append(偏)
+        起 = 偏 + len(词)
+
+
+def _找定义位置(全文, 词, 当前偏移):
+    """在本文件里找「词」的定义行：先往上找最近一处，找不到就往下第一处。"""
+    if not 词:
+        return None
+    名 = re.escape(词)
+    尾 = r"(?![0-9A-Za-z_\u4e00-\u9fff])"
+    模式 = re.compile(
+        r"^[ \t]*(?:类|结构|枚举|函数|方法|局函数|定义|常量)[ \t]+" + 名 + 尾 + r"|"
+        r"^[ \t]*[A-Za-z\u4e00-\u9fff_][^\s#]*[ \t]+" + 名 + r"[ \t]*[:=][ \t]|"
+        r"^[ \t]*" + 名 + r"[ \t]*[:=][ \t]", re.M)
+    命中 = [m.start() for m in 模式.finditer(全文) if m.start() != 当前偏移]
+    if not 命中:
+        return None
+    上 = [p for p in 命中 if p < 当前偏移]
+    return 上[-1] if 上 else 命中[0]
+
+
+def _解码(原字节):
+    """把文件字节读成 (文本, 编码名, 换行风格)。UTF-8(BOM) → UTF-8 → GBK，全不行就带替换读。"""
+    for 试, 名 in (("utf-8-sig", "UTF-8"), ("utf-8", "UTF-8"), ("gbk", "GBK")):
+        try:
+            return 原字节.decode(试).replace("\r\n", "\n").replace("\r", "\n"), 名, \
+                   ("CRLF" if b"\r\n" in 原字节[:4096] else "LF")
+        except UnicodeDecodeError:
+            continue
+    return 原字节.decode("utf-8", errors="replace").replace("\r\n", "\n"), "UTF-8", "LF"
+
+
 def _打开系统(路径):
     """用系统默认程序打开文件 / 目录，三平台都走通。"""
     if os.name == "nt":
@@ -217,6 +270,9 @@ def 读版本():
     "自动配对": True,
     "缩进线": False,
     "保存去尾空格": True,
+    "保存备份": True,             # 覆盖已有文件前，先留一份 .bak
+    "自动保存草稿": True,         # 每 60 秒把没存的内容写一份草稿，崩了/断电还能捞回来
+    "全词匹配": False,            # 查找默认不要求全词
     "状态栏字数": True,
     "大纲": False,                # 左侧大纲视图，默认收起
     "补全": True,                 # 关键词补全（拼音/中文前缀）
@@ -342,6 +398,10 @@ class 幼雅IDE(tk.Tk):
         self.补全框 = None
         self.补全列表 = None
         self.设置 = dict(默认设置)
+        # 当前文件的两件「物理属性」：状态栏显示，保存时按原样写回
+        self.文件编码 = "UTF-8"
+        self.文件换行 = "LF"
+        self._草稿文件 = None
 
         self.title("幼雅 IDE")
         self.minsize(820, 500)
@@ -366,6 +426,8 @@ class 幼雅IDE(tk.Tk):
         self._更标题()
         self.protocol("WM_DELETE_WINDOW", self._退出)
         self.after(60, self._处理队列)
+        self.after(700, self._查草稿)
+        self.after(4000, self._自动保存开始)
 
     # ------------------------------------------------------------ 配置
     def _读配置(self):
@@ -876,6 +938,9 @@ class 幼雅IDE(tk.Tk):
               ("自动换行", "长行折到下一行"), ("括号匹配", "光标旁括号自动配对高亮"),
               ("自动配对", "打左括号/引号自动补右"), ("状态栏字数", "状态栏显示字数"),
               ("保存去尾空格", "保存时清掉行尾空格"), ("Tab转空格", "Tab 插入空格而不是制表符"),
+              ("保存备份", "覆盖保存前先留一份 .bak"),
+              ("自动保存草稿", "每 60 秒存一份草稿，断电/崩溃后可恢复"),
+              ("全词匹配", "查找默认要求整词一致（abc 不匹配 abcd）"),
               ("大纲", "左侧大纲视图（函数/类/枚举一览）"),
               ("补全", "关键词补全（打 xi 或 显 就提示，最多 4 行）")]
         变量 = {}
@@ -913,6 +978,8 @@ class 幼雅IDE(tk.Tk):
         def 关():
             for 键, v in 变量.items():
                 self.设置[键] = bool(v.get())
+            if getattr(self, "全词变量", None) is not None:
+                self.全词变量.set(bool(self.设置.get("全词匹配", False)))
             self._应用开关()
             self._写配置()
             窗.destroy()
@@ -1071,12 +1138,18 @@ class 幼雅IDE(tk.Tk):
         self.替换输入.pack(side="left", pady=5)
         self.正则变量 = tk.BooleanVar(value=False)
         self.区分变量 = tk.BooleanVar(value=True)
+        self.全词变量 = tk.BooleanVar(value=bool(self.设置.get("全词匹配", False)))
         tk.Checkbutton(self.查找框, text="正则", variable=self.正则变量,
                        command=lambda: self._找下一个(从头=True), bd=0,
                        bg=色["工具栏"], fg=色["菜单字"], selectcolor=色["工具栏"],
                        activebackground=色["工具栏"], activeforeground=色["前景"],
                        font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(6, 0))
         tk.Checkbutton(self.查找框, text="区分大小写", variable=self.区分变量,
+                       command=lambda: self._找下一个(从头=True), bd=0,
+                       bg=色["工具栏"], fg=色["菜单字"], selectcolor=色["工具栏"],
+                       activebackground=色["工具栏"], activeforeground=色["前景"],
+                       font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(4, 0))
+        tk.Checkbutton(self.查找框, text="全词", variable=self.全词变量,
                        command=lambda: self._找下一个(从头=True), bd=0,
                        bg=色["工具栏"], fg=色["菜单字"], selectcolor=色["工具栏"],
                        activebackground=色["工具栏"], activeforeground=色["前景"],
@@ -1224,6 +1297,13 @@ class 幼雅IDE(tk.Tk):
         self.光标标签 = tk.Label(条, text="行 1, 列 1", bg=色["状态栏"], fg="#ffffff",
                              font=("Consolas", 9), padx=10)
         self.光标标签.pack(side="right")
+        # 文件的两个物理属性：编码、换行。别人给的文件是 GBK / CRLF，保存时要按原样写回
+        self.换行标 = tk.Label(条, text="LF", bg=色["状态栏"], fg="#ffffff",
+                            font=("Consolas", 9), padx=6)
+        self.换行标.pack(side="right")
+        self.编码标 = tk.Label(条, text="UTF-8", bg=色["状态栏"], fg="#ffffff",
+                            font=("Consolas", 9), padx=6)
+        self.编码标.pack(side="right")
         tk.Label(条, text=f"幼雅 {self.版本}", bg=色["状态栏"], fg="#ffffff",
                  font=("Microsoft YaHei UI", 9), padx=10).pack(side="right")
         self.主题标签 = tk.Label(条, text=f"主题 {self.设置.get('主题', '黑')}",
@@ -1249,6 +1329,8 @@ class 幼雅IDE(tk.Tk):
         b("<Down>", self._补全下)
         b("<Up>", self._补全上)
         b("<Button-1>", lambda e: self._补全藏())
+        b("<Button-3>", self._右键菜单)
+        self.bind_all("<F12>", lambda e: self._跳到定义())
         self.bind_all("<Control-n>", lambda e: self._新文件())
         self.bind_all("<Control-o>", lambda e: self._打开())
         self.bind_all("<Control-s>", lambda e: self._保存())
@@ -1680,7 +1762,19 @@ class 幼雅IDE(tk.Tk):
 
     def _更光标(self):
         行, 列 = self.编辑.index("insert").split(".")
-        self.光标标签.config(text=f"行 {行}, 列 {int(列) + 1}")
+        选 = ""
+        try:
+            if self.编辑.tag_ranges("sel"):
+                起, 止 = self.编辑.index("sel.first"), self.编辑.index("sel.last")
+                选数 = int(self.编辑.count(起, 止, "chars")[0])
+                if 选数:
+                    选 = f" · 选中 {选数} 字"
+        except (tk.TclError, IndexError, TypeError):
+            选 = ""
+        self.光标标签.config(text=f"行 {行}, 列 {int(列) + 1}{选}")
+        if getattr(self, "编码标", None) is not None:
+            self.编码标.config(text=self.文件编码)
+            self.换行标.config(text=self.文件换行)
         if getattr(self, "字数标签", None) is not None and self.设置.get("状态栏字数", True):
             文 = self.编辑.get("1.0", "end-1c")
             行数 = 文.count("\n") + 1
@@ -2063,35 +2157,29 @@ class 幼雅IDE(tk.Tk):
         """按当前模式（普通 / 正则）算出所有命中的 (起, 止)。"""
         if not 词:
             return []
+        文 = self.编辑.get("1.0", "end-1c")
+        行起 = [0]
+        for i, 字 in enumerate(文):
+            if 字 == "\n":
+                行起.append(i + 1)
+        import bisect
+
+        def 到索引(偏):
+            行 = bisect.bisect_right(行起, 偏) - 1
+            return f"{行 + 1}.{偏 - 行起[行]}"
+
         if hasattr(self, "正则变量") and self.正则变量.get():
             try:
                 式 = re.compile(词, self._正则旗())
             except re.error as e:
                 self._状态(f"正则写错了：{e}")
                 return []
-            文 = self.编辑.get("1.0", "end-1c")
-            行起 = [0]
-            for i, 字 in enumerate(文):
-                if 字 == "\n":
-                    行起.append(i + 1)
-            import bisect
-
-            def 到索引(偏):
-                行 = bisect.bisect_right(行起, 偏) - 1
-                return f"{行 + 1}.{偏 - 行起[行]}"
-
-            return [(到索引(m.start()), 到索引(m.end())) for m in 式.finditer(文)]
-        出 = []
-        起 = "1.0"
-        不分 = hasattr(self, "区分变量") and not self.区分变量.get()
-        while True:
-            位 = self.编辑.search(词, 起, stopindex="end", nocase=不分 or None)
-            if not 位:
-                break
-            末 = f"{位}+{len(词)}c"
-            出.append((位, 末))
-            起 = 末
-        return 出
+            段 = [(m.start(), m.end()) for m in 式.finditer(文)]
+        else:
+            区分 = not (hasattr(self, "区分变量") and not self.区分变量.get())
+            全词 = hasattr(self, "全词变量") and self.全词变量.get()
+            段 = [(偏, 偏 + len(词)) for 偏 in _逐字命中(文, 词, 区分, 全词)]
+        return [(到索引(a), 到索引(b)) for a, b in 段]
 
     def _找下一个(self, 从头=False):
         词 = self.查找输入.get()
@@ -2297,11 +2385,26 @@ class 幼雅IDE(tk.Tk):
         if not 路径:
             return
         try:
-            with open(路径, "r", encoding="utf-8-sig") as f:
-                文 = f.read()
+            with open(路径, "rb") as f:
+                原字节 = f.read()
         except OSError as e:
             messagebox.showerror("打不开", f"{路径}\n{e}", parent=self)
             return
+        # 二进制/超大文件不硬塞进编辑框：以前拖进来就是满屏乱码 + 卡住
+        if b"\x00" in 原字节[:4096]:
+            messagebox.showinfo("这是二进制文件",
+                                f"{os.path.basename(路径)} 不是文本（幼雅程序/文本才能编辑）。",
+                                parent=self)
+            return
+        if len(原字节) > 8 * 1024 * 1024 and not messagebox.askyesno(
+                "文件很大", f"{len(原字节) // 1024 // 1024} MB，打开可能有点卡，继续？",
+                parent=self):
+            return
+        # 编码按三档试：UTF-8(BOM) → UTF-8 → GBK。Windows 上别人给的文件多半是 GBK，
+        # 以前一律按 UTF-8 读，中文会读成乱码；读进来之后保存要按原样写回去。
+        文, 编码, 换行 = _解码(原字节)
+        self.文件编码 = 编码
+        self.文件换行 = 换行
         self.编辑.delete("1.0", "end")
         self.编辑.insert("1.0", 文)
         self.编辑.edit_reset()
@@ -2326,11 +2429,12 @@ class 幼雅IDE(tk.Tk):
             return
         路径 = self.路径
         try:
-            with open(路径, "r", encoding="utf-8-sig") as f:
-                文 = f.read()
+            with open(路径, "rb") as f:
+                原字节 = f.read()
         except OSError as e:
             messagebox.showerror("读不了", f"{路径}\n{e}", parent=self)
             return
+        文, self.文件编码, self.文件换行 = _解码(原字节)
         self.编辑.delete("1.0", "end")
         self.编辑.insert("1.0", 文)
         self.编辑.edit_reset()
@@ -2369,17 +2473,195 @@ class 幼雅IDE(tk.Tk):
                     self.编辑.delete("1.0", "end")
                     self.编辑.insert("1.0", 净)
                     self.编辑.edit_reset()
-            with open(路径, "w", encoding="utf-8", newline="\n") as f:
+            # 覆盖别人的文件之前先留一份 .bak（只留最近一次，不堆垃圾）
+            if self.设置.get("保存备份", True) and os.path.exists(路径) and not 另存:
+                try:
+                    with open(路径, "rb") as 旧:
+                        旧字节 = 旧.read()
+                    with open(路径 + ".bak", "wb") as 备:
+                        备.write(旧字节)
+                except OSError:
+                    pass        # 备份失败不能拦住保存本身
+            # 换行按文件原样写回：CRLF 的文件保存后仍是 CRLF，不会整文件变成 LF
+            with open(路径, "w", encoding="utf-8" if self.文件编码 != "GBK" else "gbk",
+                      newline=("\r\n" if self.文件换行 == "CRLF" else "\n")) as f:
                 f.write(self.编辑.get("1.0", "end-1c"))
         except OSError as e:
             messagebox.showerror("保存失败", f"{路径}\n{e}", parent=self)
             return False
         self.路径 = 路径
         self.脏 = False
+        self._清草稿()
         self._更标题()
         self._记最近(路径)
         self._状态(f"已保存 {os.path.basename(路径)}")
         return True
+
+    # ------------------------------------------------------------ 草稿与崩溃恢复（0.12.39）
+    # 每 60 秒把没保存的内容写一份到 临时/自动保存/，下次开 IDE 时比对磁盘：
+    # 磁盘上没有/不一样，就问一句「恢复吗」。断电、蓝屏、手滑关窗都能捞回来。
+    def _草稿目录(self):
+        目 = os.path.join(根目录, "临时", "自动保存")
+        os.makedirs(目, exist_ok=True)
+        return 目
+
+    def _草稿路径(self):
+        if self.路径:
+            名 = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "_", self.路径)[-120:]
+        else:
+            名 = "未命名"
+        return os.path.join(self._草稿目录(), 名 + ".json")
+
+    def _写草稿(self):
+        文 = self.编辑.get("1.0", "end-1c")
+        if not 文.strip():
+            return
+        档 = {"路径": self.路径 or "", "文": 文, "编码": self.文件编码,
+              "换行": self.文件换行, "时间": time.strftime("%Y-%m-%d %H:%M:%S")}
+        try:
+            with open(self._草稿路径(), "w", encoding="utf-8") as f:
+                json.dump(档, f, ensure_ascii=False)
+            self._草稿文件 = self._草稿路径()
+        except OSError:
+            pass
+
+    def _清草稿(self):
+        for 路 in (self._草稿文件, self._草稿路径(),
+                   os.path.join(self._草稿目录(), "未命名.json")):
+            try:
+                if 路 and os.path.exists(路):
+                    os.remove(路)
+            except OSError:
+                pass
+        self._草稿文件 = None
+
+    def _自动保存开始(self):
+        if self.设置.get("自动保存草稿", True):
+            self._自动保存一遍()
+
+    def _自动保存一遍(self):
+        try:
+            if self.设置.get("自动保存草稿", True) and self.脏:
+                self._写草稿()
+        finally:
+            self.after(60000, self._自动保存一遍)
+
+    def _查草稿(self):
+        目 = self._草稿目录()
+        try:
+            名们 = sorted(os.listdir(目))
+        except OSError:
+            return
+        有 = []
+        for 名 in 名们:
+            if not 名.endswith(".json"):
+                continue
+            全 = os.path.join(目, 名)
+            try:
+                with open(全, "r", encoding="utf-8") as f:
+                    档 = json.load(f)
+            except (OSError, ValueError):
+                continue
+            路径, 文, 时刻 = 档.get("路径", ""), 档.get("文", ""), 档.get("时间", "")
+            if not isinstance(文, str) or not 文.strip():
+                continue
+            盘 = None
+            if 路径 and os.path.exists(路径):
+                try:
+                    with open(路径, "rb") as f:
+                        盘 = _解码(f.read())[0]
+                except OSError:
+                    盘 = None
+            if 盘 == 文:
+                try:
+                    os.remove(全)            # 早就正常存过盘了，草稿是多余的
+                except OSError:
+                    pass
+                continue
+            有.append((全, 路径, 文, 时刻))
+        if not 有:
+            return
+        说 = "、".join(os.path.basename(p) if p else "未命名" for _, p, _, _ in 有[:5])
+        if not messagebox.askyesno(
+                "有没保存的草稿",
+                f"上次没正常退出，留下了 {len(有)} 份草稿：\n{说}\n\n现在打开最后一份吗？",
+                parent=self):
+            return
+        全, 路径, 文, 时刻 = 有[-1]
+        self.编辑.delete("1.0", "end")
+        self.编辑.insert("1.0", 文)
+        self.编辑.edit_reset()
+        self.路径 = 路径 or None
+        self.脏 = True
+        self._更标题()
+        self._高亮()
+        self._更光标()
+        self._状态(f"已恢复草稿（{时刻}）")
+
+    # ------------------------------------------------------------ 跳到定义 / 右键菜单（0.12.39）
+    def _光标词(self):
+        """光标所在的那个名字：中文/字母/数字/下划线连着的一串。"""
+        位 = self.编辑.index("insert")
+        行文 = self.编辑.get(f"{位} linestart", f"{位} lineend")
+        列 = int(位.split(".")[1])
+        字 = re.compile(r"[0-9A-Za-z_\u4e00-\u9fff]")
+        起 = 列
+        while 起 > 0 and 字.match(行文[起 - 1]):
+            起 -= 1
+        止 = 列
+        while 止 < len(行文) and 字.match(行文[止]):
+            止 += 1
+        return 行文[起:止]
+
+    def _跳到定义(self):
+        词 = self._光标词()
+        if not 词:
+            self._状态("光标不在名字上")
+            return
+        全文 = self.编辑.get("1.0", "end-1c")
+        行号 = int(self.编辑.index("insert").split(".")[0])
+        当前 = sum(len(x) + 1 for x in 全文.split("\n")[:行号 - 1])
+        目标 = _找定义位置(全文, 词, 当前)
+        if 目标 is None:
+            self._状态(f"本文件没找到「{词}」的定义")
+            return
+        行 = 全文.count("\n", 0, 目标) + 1
+        self.编辑.mark_set("insert", f"{行}.0")
+        self.编辑.see(f"{行}.0")
+        self._状态(f"跳到「{词}」的定义：第 {行} 行")
+
+    def _右键菜单(self, 事件):
+        菜 = tk.Menu(self, tearoff=0)
+        有选 = bool(self.编辑.tag_ranges("sel"))
+        菜.add_command(label="撤销", accelerator="Ctrl+Z",
+                     command=lambda: self.编辑.event_generate("<<Undo>>"))
+        菜.add_command(label="重做", accelerator="Ctrl+Y",
+                     command=lambda: self.编辑.event_generate("<<Redo>>"))
+        菜.add_separator()
+        菜.add_command(label="剪切", accelerator="Ctrl+X",
+                     command=lambda: self.编辑.event_generate("<<Cut>>"))
+        菜.add_command(label="复制", accelerator="Ctrl+C",
+                     command=lambda: self.编辑.event_generate("<<Copy>>"))
+        菜.add_command(label="粘贴", accelerator="Ctrl+V",
+                     command=lambda: self.编辑.event_generate("<<Paste>>"))
+        菜.add_separator()
+        菜.add_command(label="查找选中", command=self._查找选中,
+                     state=("normal" if 有选 else "disabled"))
+        菜.add_command(label="跳到定义", accelerator="F12", command=self._跳到定义)
+        菜.add_command(label="切换注释", accelerator="Ctrl+/", command=self._切换注释)
+        菜.add_separator()
+        菜.add_command(label="保存", accelerator="Ctrl+S", command=self._保存)
+        try:
+            菜.tk_popup(事件.x_root, 事件.y_root)
+        finally:
+            菜.grab_release()
+
+    def _查找选中(self):
+        选 = self.编辑.get("sel.first", "sel.last") if self.编辑.tag_ranges("sel") else ""
+        self._查找条(替换=False)
+        self.查找输入.delete(0, "end")
+        self.查找输入.insert(0, 选.replace("\n", " "))
+        self._找下一个(从头=True)
 
     # ------------------------------------------------------------ 运行
     def _环境(self):
@@ -3092,9 +3374,13 @@ class 幼雅IDE(tk.Tk):
             "Ctrl+,        设置面板",
             "Ctrl+`        收起/展开输出面板",
             "F11           专注模式（只留编辑区）",
+            "F12           跳到定义（光标所在名字在本文件里的定义）",
             "Ctrl+Shift+C  统计字数",
             "Ctrl+滚轮     字号",
             "Tab / Shift+Tab  缩进 / 反缩进",
+            "右键          剪切/复制/粘贴、查找选中、跳定义、注释、保存",
+            "（状态栏）    行号/列号、选中字数、编码（UTF-8/GBK）、换行（LF/CRLF）",
+            "（自动保存）  每 60 秒存草稿到 临时/自动保存/，断电崩溃下次开 IDE 会问是否恢复",
         ]), parent=self)
 
     def _环境体检(self):
@@ -3213,6 +3499,7 @@ class 幼雅IDE(tk.Tk):
             self._停止()
         if not self._可丢弃():
             return
+        self._清草稿()
         self._写配置()
         self.destroy()
 

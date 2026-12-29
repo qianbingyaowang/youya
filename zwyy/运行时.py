@@ -5,8 +5,9 @@
   环境        —— 变量作用域链，支持「隐式自身」（方法内直接访问字段）
   解释器      —— 语句/表达式求值、函数与类的调用、错误定位
 
-性能说明：这是 0.1 版的参考实现，追求「能跑对 + 错误信息好看」，
-不是追求速度。真正的速度靠 v0.2 的后端（输出 C 给 clang -O2）。
+性能说明：这是**主解释器**（随版本持续优化，0.12 起做了槽位化，
+语句分派走预编译的处理表），设计上仍优先「跑得对 + 错误信息好看」；
+要速度就用 C 后端：`幼雅 构建 文件.zwyy`（`构建工程` 文件默认 -O3）。
 """
 
 import contextlib
@@ -391,7 +392,12 @@ class 解释器:
         from .快译 import 编译块
         try:
             出 = 编译块(self, 语句列表, 允许降级)
-        except Exception:
+        except Exception as 错:          # noqa: BLE001 —— 快译编不出来就退回树遍历
+            # 降级本身是设计内的，但一声不响会让人以为快译在生效。ZY_DEBUG=1 时说出来。
+            import os
+            if os.environ.get("ZY_DEBUG"):
+                print(f"[幼雅·快译] 这段退回解释：{type(错).__name__}: {错}",
+                      file=sys.stderr)
             出 = None
         self.快译表[键] = (语句列表, 出)
         return 出
@@ -403,12 +409,18 @@ class 解释器:
             return v
         return self.求值(e, 环境_)
 
+    # 收尾阶段的错不能凭空消失（0.12.39）：以前 `延迟` 块里出错、`使用` 关闭资源
+    # 出错都是一句 `except Exception: pass`，程序看着正常，其实有事没做完。
+    # 现在延迟块的错一律报到 stderr（带 `[幼雅·延迟]` 前缀，不影响退出码）；
+    # 关闭资源时的错只在 ZY_DEBUG=1 时打，避免「重复关闭」这类无害异常刷屏。
     def _跑延迟(self, 列表):
         for 体, 环境_ in reversed(列表):
             try:
                 self.执行块(体, 环境_)
-            except Exception:
-                pass
+            except Exception as 错:      # noqa: BLE001
+                if isinstance(错, (返回信号, 跳出信号, 继续信号)):
+                    continue
+                print(f"[幼雅·延迟] 延迟块里的错误：{错}", file=sys.stderr)
         列表.clear()
 
     # ------------------------------------------------------------ 语句
@@ -695,8 +707,10 @@ class 解释器:
                 关闭.函数(self, [], {}, 节点)
             else:
                 关闭()
-        except Exception:
-            pass
+        except Exception as 错:          # noqa: BLE001
+            import os
+            if os.environ.get("ZY_DEBUG"):
+                print(f"[幼雅·关闭] {错}", file=sys.stderr)
 
     def _跑py块(self, s, 环境_):
         """`声明` + `py … end`：整段交给 Python 跑，变量按桥指令双向搬。
@@ -716,7 +730,10 @@ class 解释器:
         缓存 = getattr(self, "_py缓存", None)
         if 缓存 is None:
             缓存 = self._py缓存 = {}
-        码 = 缓存.get(id(s))
+        # 0.12.39：缓存键从 id(s) 换成「语言 + 块内容」。id() 是对象地址，
+        # 节点被回收后新对象可能复用同一个地址，旧码会被错认成新块的编译结果。
+        键 = (语言, s.源)
+        码 = 缓存.get(键)
         if 码 is None:
             位置 = f"{self.文件} 第{s.行}行的 {语言} 块"
             try:
@@ -727,7 +744,7 @@ class 解释器:
                     f"`{语言}` 块里的 {内嵌语言.get(语言, 语言)} 语法错了：{e.msg}", s,
                     f"块内第 {e.lineno} 行：{行内}" if 行内 else
                     "整段必须是能直接喂给目标的代码")
-            缓存[id(s)] = 码
+            缓存[键] = 码
 
         导入 = getattr(s, "导入", None)
         导出 = getattr(s, "导出", None)
@@ -754,6 +771,8 @@ class 解释器:
             raise
         except SystemExit:
             raise
+        except KeyboardInterrupt:
+            raise                     # Ctrl+C 是用户按的，不能包装成「程序出错」
         except BaseException as e:
             self.运行错(
                 f"`{语言}` 块里抛出了 {type(e).__name__}：{e}", s,
@@ -1607,6 +1626,11 @@ class 解释器:
             if 正 is not None:
                 return 内置函数(名, 改名提示)
 
+        if isinstance(对象, dict):
+            # 0.12.39：字典没有「点取键」。这句提示以前只列方法，孩子会以为字典坏了。
+            self.运行错(
+                f"「字典」没有成员 `{名}`", 节点,
+                f"取键用下标：`记录[\"{名}\"]`；要带默认值用 `记录.取值(\"{名}\", 默认)`")
         self.运行错(
             f"「{类型名(对象)}」没有成员 `{名}`", 节点,
             self._成员提示(对象, 名))

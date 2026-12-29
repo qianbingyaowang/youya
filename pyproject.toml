@@ -1,0 +1,44 @@
+# 幼雅（zwyy）工程元数据
+#
+# 目标只有两个：让工具链（pip / IDE / 打包器）认得这个项目，
+# 以及把「跑起来需要什么」写成一份可查的清单。不是要上 PyPI。
+#
+#   pip install -e .        # 装成可编辑包，之后 `youya` 就是命令行入口
+#   python3 幼雅.py …       # 不装也能用，老办法照旧
+#
+# 声明「零第三方依赖」是硬约束：纯解释执行只用标准库，C 后端额外要
+# gcc/clang（系统包，不是 pip 包），配置门槛见 文档/配置与排错.md。
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "youya"
+version = "0.12.39"
+description = "幼雅（zwyy）：一门中文静态类型编程语言，解释器 + C 后端，自带 IDE 与 110 个生态库"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "青瓷听雨" }]
+keywords = ["chinese", "programming-language", "compiler", "zwyy", "幼雅"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Natural Language :: Chinese (Simplified)",
+    "Topic :: Software Development :: Compilers",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/qianbingyaowang/youya"
+Documentation = "https://github.com/qianbingyaowang/youya/tree/main/文档"
+
+[project.scripts]
+youya = "zwyy.cli:命令行"
+
+[tool.setuptools]
+packages = ["zwyy"]
+
+[tool.setuptools.package-data]
+zwyy = ["*.md"]

@@ -13,7 +13,7 @@
   · 每种跑 3 次取最快。四路算出来的结果必须一模一样，不一样直接报错——
     比较速度的前提是算的是同一件事。
 
-跑法：python3 基准/跑基准.py      （Windows 用 D:/dev/python311/python.exe）
+跑法：python3 基准/跑基准.py      （用当前这个 python，别换解释器跑，否则 Python 列的数不可比）
 """
 import os
 import platform
@@ -39,6 +39,31 @@ import time
 
 def 有gcc():
     return shutil.which("gcc") is not None
+
+
+def gcc版本():
+    """表头要写实际用的编译器版本，不能写死成某台机器的 11.4。"""
+    try:
+        r = subprocess.run(["gcc", "--version"], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True,
+                           encoding="utf-8", errors="replace")
+        行 = (r.stdout or "").strip().splitlines()
+        if not 行:
+            return "gcc（版本未报）"
+        段 = 行[0].split()
+        for 片 in 段:
+            if 片[:1].isdigit():
+                # "11.4.0-1ubuntu1~22.04.5)" → "11.4.0"
+                干净 = ""
+                for 字 in 片:
+                    if 字.isdigit() or 字 == ".":
+                        干净 += 字
+                    else:
+                        break
+                return "gcc " + 干净.rstrip(".")
+        return 行[0][:40]
+    except OSError:
+        return "gcc（取不到版本）"
 
 
 def 跑一次(命令, 工作目录=None):
@@ -143,15 +168,16 @@ def 主():
         print(f"· {名} 已量完（结果 {解释结果}）")
 
     print()
+    编译器 = gcc版本() if 有gcc() else "没装 gcc（C 两列空着）"
     print(f"平台：{platform.system()} {platform.release()} / Python {platform.python_version()}"
-          f" / gcc 11.4｜每路跑 {次数} 次取最快，只算计算本体（不含进程启动）")
+          f" / {编译器}｜每路跑 {次数} 次取最快，只算计算本体（不含进程启动）")
     print()
-    print("| 题目 | 幼雅 解释器 | 幼雅 原生 -O2 | 幼雅 工程 -O3 | C -O2 | C -O3 | 工程 / C-O3 |")
-    print("| --- | --- | --- | --- | --- | --- | --- |")
+    print("| 题目 | 幼雅 解释器 | 幼雅 原生 -O2 | 幼雅 工程 -O3 | Python | C -O2 | C -O3 | 工程 / C-O3 |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- |")
     for 名, 说明, 解释花, 原生花, 工程花, py花, c花, c花3 in 表:
         比 = f"{工程花 / c花3:.2f}×" if (工程花 and c花3) else "—"
         print(f"| {说明} | {时间(解释花)} | {时间(原生花)} | {时间(工程花)} | "
-              f"{时间(c花)} | {时间(c花3)} | **{比}** |")
+              f"{时间(py花)} | {时间(c花)} | {时间(c花3)} | **{比}** |")
     print()
     print("（「工程 / C-O3」＝幼雅工程件的耗时是同类手写 C 的几倍，越接近 1 越好。）")
     shutil.rmtree(临时, ignore_errors=True)

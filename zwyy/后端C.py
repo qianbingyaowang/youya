@@ -10,7 +10,8 @@
 
 这一版覆盖：变量、显示、算术比较逻辑、如果、循环、遍历、函数、返回、
 列表/字典/元组、取索引、类与构造、抛错/试错。剩下的（枚举、匹配、
-匿名函数、标准库模块）逐步补。
+匿名函数、标准库模块）在后续版本陆续补齐——本文件顶部列的就是当前实际支持面，
+不写进这里的，就是还没做。
 """
 
 import os
@@ -39,18 +40,70 @@ class 后端不支持(Exception):
 
 
 编译器候选 = [
-    # Windows（本机开发环境优先）
-    r"D:\dev\msys64\ucrt64\bin\gcc.exe",
-    r"C:\msys64\ucrt64\bin\gcc.exe",
-    # Linux / macOS
+    # Linux / macOS（先走 PATH，别把某台机器的安装路径写死）
     "cc", "gcc", "clang",
     "/usr/bin/cc", "/usr/bin/gcc", "/usr/bin/clang",
 ]
 
+# 0.12.39：`优化` 参数只让写这些前缀。以前是把调用方给的字符串直接拼进 gcc
+# 命令行，`-o 某个文件` 这种就能把编译产物写到别处去，还会绕过后面的 -o。
+_优化放行前缀 = ("-O", "-g", "-m", "-f", "-std=", "-D", "-U",
+                 "-pthread", "-W", "-w", "-pipe", "-I", "-L", "-l")
+
+
+def _核优化档(档):
+    """校验 `优化` 参数里的每一项，不放行的直接报错（带该写什么）。"""
+    收 = []
+    for 项 in 档:
+        文 = str(项).strip()
+        if not 文:
+            continue
+        if 文 in ("-o", "-c", "-S", "-E") or 文.startswith("-o="):
+            raise 后端不支持(
+                f"`优化` 里不能写 `{文}`",
+                "这里只放优化/调试档，比如 \"-O2\"、\"-O3\"、\"-g\"、"
+                "\"-march=native\"；输出路径用 `--输出 路径`")
+        if not 文.startswith(_优化放行前缀):
+            raise 后端不支持(
+                f"`优化` 里这一项不认识：`{文}`",
+                "能写的是 -O0/-O1/-O2/-O3/-Os、-g、-march=…、-mtune=…、"
+                "-flto、-funroll-loops 这类编译参数；不是这一类的就别往里塞")
+        if any(字 in 文 for 字 in (" ", "\t", ";", "&", "|", ">", "<", "$")):
+            raise 后端不支持(
+                f"`优化` 里一项只能是一个编译参数，`{文}` 里夹了空格或特殊符号",
+                "分开写：优化=[\"-O3\", \"-march=native\"]，不要拼成一串命令")
+        收.append(文)
+    return 收
+
+
+def _编译器候选表():
+    r"""编译器从哪找（0.12.39）：环境变量 ZY_CC → PATH → 常见安装位置。
+
+    以前这里硬编码了作者本机的 `D:\dev\msys64\...\gcc.exe`，
+    别人机器上要么找不到编译器、要么误用一个奇怪版本。现在只认
+    「用户自己指的」和「系统里真装了」的两类路径。
+    """
+    import shutil
+    表 = []
+    外 = os.environ.get("ZY_CC")
+    if 外:
+        表.append(外)
+    表.extend(编译器候选)
+    if os.name == "nt":
+        根们 = [os.environ.get("MSYS2_ROOT") or "",
+                r"C:\msys64", r"D:\dev\msys64", r"C:\mingw64"]
+        for 根 in 根们:
+            if not 根:
+                continue
+            for 子 in ("ucrt64", "mingw64", "clang64"):
+                表.append(os.path.join(根, 子, "bin", "gcc.exe"))
+                表.append(os.path.join(根, 子, "bin", "clang.exe"))
+    return 表
+
 
 def 找编译器():
     import shutil
-    for 候选 in 编译器候选:
+    for 候选 in _编译器候选表():
         if os.sep in 候选 or ":" in 候选:
             if os.path.isfile(候选):
                 return 候选
@@ -3902,6 +3955,7 @@ class 生成器:
         出.append("}")
         出.append(f"static zyc_{i} *zyc_{i}_新(void) {{")
         出.append(f"    zyc_{i} *自己 = (zyc_{i} *)malloc(sizeof(zyc_{i}));")
+        出.append('    if (!自己) zy_致命("内存不够");')
         出.append("    memset(自己, 0, sizeof *自己);")
         出.append(f"    自己->类型 = &zyc_{i}_类;")
         出.append(f"    zyc_{i}_默认(自己);")
@@ -4886,8 +4940,28 @@ def 生成(树, 文件="<未知>", 源码="", 精确行号=False):
     return 生成器(树, 文件, 源码, 精确行号=精确行号).生成()
 
 
+def _清旧构建临时():
+    r"""把一天前的 `zy_build_*` 临时目录扫掉。
+
+    编译失败时会故意留着临时 .c 给人复现，但留多了就是垃圾，所以每次构建
+    顺手清一遍超过 24 小时的（正在被别的进程用的删不掉就跳过，无所谓）。
+    """
+    import glob as _glob
+    import shutil as _shutil
+    import tempfile as _tempfile
+    import time as _time
+    底 = _tempfile.gettempdir()
+    界 = _time.time() - 24 * 3600
+    for 路 in _glob.glob(os.path.join(底, "zy_build_*")):
+        try:
+            if os.path.isdir(路) and os.path.getmtime(路) < 界:
+                _shutil.rmtree(路, ignore_errors=True)
+        except OSError:
+            pass
+
+
 def 构建(树, 文件="<未知>", 源码="", 输出=None, 调试=False,
-         允许溢出=False, 不检查=False, 资源=None, 无控制台=False,
+         允许溢出=False, 资源=None, 无控制台=False,
          激进=False, 优化=None, 严格限制=False, 留汇编=False,
          精确行号=False):
     gcc = 找编译器()
@@ -4917,6 +4991,7 @@ def 构建(树, 文件="<未知>", 源码="", 输出=None, 调试=False,
         f.write(码)
 
     import tempfile
+    _清旧构建临时()
     目 = tempfile.mkdtemp(prefix="zy_build_")
     临基 = os.path.join(目, "zy")
     临C = 临基 + ".c"
@@ -4931,6 +5006,11 @@ def 构建(树, 文件="<未知>", 源码="", 输出=None, 调试=False,
         档 = [优化]
     else:
         档 = list(优化)
+    # 0.12.39：`优化` 是外部传进来的字符串，直接拼进 gcc 命令等于让人往命令行里
+    # 塞 `-o /etc/xxx` 这类东西。这里只放行编译器档位/常见调优前缀，别的一律报错。
+    档 = _核优化档(档)
+    if 调试:
+        档 = 档 + ["-g"]          # --调试 / -g：留着符号，gdb 能对着源码断点
     if 激进:
         档 = ["-O3", "-march=native", "-flto", "-funroll-loops",
               "-fomit-frame-pointer"]
@@ -4961,13 +5041,11 @@ def 构建(树, 文件="<未知>", 源码="", 输出=None, 调试=False,
     r = subprocess.run(参数, capture_output=True, text=True, encoding="utf-8",
                        errors="replace")
     if r.returncode != 0:
+        # 0.12.39：以前先把临时 .c 删掉、再在报错里把这个已经不存在的路径打出来，
+        # 用户照着去找什么都没有。现在临时文件留着（本来就写在 .c 旁边的
+        # `zyc_sources` 目录里也不一样——那是给人看的），清理交给 finally。
         痕迹 = 临C
-        try:
-            if os.path.exists(临C):
-                os.remove(临C)
-        except OSError:
-            pass
-        raise 后端不支持("gcc 编译失败（" + 痕迹 + "）：\n"
+        raise 后端不支持("gcc 编译失败（临时文件没删：" + 痕迹 + "，可直接拿它复现）：\n"
                          + (r.stderr or r.stdout))
     if not os.path.exists(临exe):
         raise 后端不支持("gcc 说成功了，却没生成可执行文件：" + 临exe)

@@ -10,6 +10,9 @@
 #include <errno.h>
 #include <setjmp.h>
 #include <math.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -21,8 +24,13 @@
 
 #if defined(__GNUC__)
 #define ZY_不内联 __attribute__((noinline))
+#define ZY_线程局部 __thread
+#elif defined(_MSC_VER)
+#define ZY_不内联
+#define ZY_线程局部 __declspec(thread)
 #else
 #define ZY_不内联
+#define ZY_线程局部 _Thread_local
 #endif
 
 static void *(*zy_原malloc)(size_t) = malloc;
@@ -41,6 +49,29 @@ static size_t zy_阈值 = (size_t)8 << 20;
 static int zy_在收 = 0;
 static int zy_日志 = -1;   /* -1 还没看过环境变量 ZY_GC_日志 */
 static char *zy_栈底 = NULL;
+
+/* ---------------- 堆锁与并行屏障（0.12.39）----------------
+   问题：并行 遍历 会开最多 64 条线程，线程里同样会 malloc（拼接、列表增长…）。
+   0.12.38 及以前有两条真实隐患：
+     1) 登记表 zy_表 没有锁，多线程同时插入会互相踩；
+     2) 线程里的分配一旦越过阈值就在**那条线程**里触发回收，扫描区间是
+        [该线程的局部变量, 主线程栈底]，两点分属不同的栈，中间很可能是未映射页
+        ——段错误；而且别的线程栈上还活着的指针不会被扫到，会被误当垃圾释放。
+
+   现在：所有对 zy_表 的读写都在 zy_堆锁 里；zy_并行中 > 0 时线程只把回收请求
+   记在 zy_该收 上，真正的回收一律等所有分片线程 join 完、由主线程补做
+   （fork-join 屏障：那一刻只剩主线程一条栈，保守扫描的区间重新变得连续可用）。 */
+#ifdef _WIN32
+static SRWLOCK zy_堆锁 = SRWLOCK_INIT;
+#define zy_堆加() AcquireSRWLockExclusive(&zy_堆锁)
+#define zy_堆解() ReleaseSRWLockExclusive(&zy_堆锁)
+#else
+static pthread_mutex_t zy_堆锁 = PTHREAD_MUTEX_INITIALIZER;
+#define zy_堆加() pthread_mutex_lock(&zy_堆锁)
+#define zy_堆解() pthread_mutex_unlock(&zy_堆锁)
+#endif
+static int zy_并行中 = 0;   /* 正在跑的分片线程数（含主线程替跑的分片） */
+static int zy_该收 = 0;     /* 并行期间攒下的回收请求 */
 
 static zy_根项 *zy_根表 = NULL;
 static size_t zy_根数 = 0, zy_根容 = 0;
@@ -105,9 +136,16 @@ static void *zy_分配(size_t 大) {
     if (大 == 0) 大 = 1;
     void *p = zy_原malloc(大);
     if (!p) { fputs("内存不够\n", stderr); exit(1); }
+    int 该收 = 0;
+    zy_堆加();
     zy_插(p, 大);
     zy_总字节 += 大;
-    if (!zy_在收 && zy_栈底 && zy_总字节 > zy_阈值) zy_回收();
+    if (zy_栈底 && !zy_在收 && zy_总字节 > zy_阈值) {
+        if (zy_并行中 > 0) zy_该收 = 1;   /* 线程里只记账，绝不在这里回收 */
+        else 该收 = 1;
+    }
+    zy_堆解();
+    if (该收) zy_回收();
     return p;
 }
 
@@ -115,24 +153,35 @@ static void *zy_再分配(void *p, size_t 大) {
     if (!p) return zy_分配(大);
     if (大 == 0) 大 = 1;
     size_t 旧大 = 0;
+    int 该收 = 0;
+    zy_堆加();
     int 有 = zy_找(p, &旧大);
     void *q = zy_原realloc(p, 大);
-    if (!q) { fputs("内存不够\n", stderr); exit(1); }
+    if (!q) { zy_堆解(); fputs("内存不够\n", stderr); exit(1); }
     if (有) zy_删(p);
     zy_插(q, 大);
     zy_总字节 += 大;
+    if (zy_栈底 && !zy_在收 && zy_总字节 > zy_阈值) {
+        if (zy_并行中 > 0) zy_该收 = 1;
+        else 该收 = 1;
+    }
+    zy_堆解();
+    if (该收) zy_回收();
     return q;
 }
 
 static void zy_释(void *p) {
     if (!p) return;
-    if (!zy_找(p, NULL)) return;   /* 表里没有：已被回收或非登记块，绝不二次 free */
+    zy_堆加();
+    if (!zy_找(p, NULL)) { zy_堆解(); return; }  /* 表里没有：已被回收或非登记块，绝不二次 free */
     zy_删(p);
+    zy_堆解();
     zy_原free(p);
 }
 
 void zy_根(void *p, size_t 大) {
     if (!p || !大) return;
+    zy_堆加();
     if (zy_根数 == zy_根容) {
         zy_根容 = zy_根容 ? zy_根容 * 2 : 32;
         zy_根表 = (zy_根项 *)zy_原realloc(zy_根表, zy_根容 * sizeof(zy_根项));
@@ -140,6 +189,7 @@ void zy_根(void *p, size_t 大) {
     zy_根表[zy_根数].p = p;
     zy_根表[zy_根数].大 = 大;
     zy_根数++;
+    zy_堆解();
 }
 
 void zy_初始化(char *栈) {
@@ -209,13 +259,19 @@ static void zy_重建表(zy_块 *块们, size_t n, unsigned char *标, size_t �
 }
 
 ZY_不内联 static void zy_回收(void) {
-    if (zy_在收 || !zy_栈底) return;
+    zy_堆加();
+    if (zy_在收 || !zy_栈底 || zy_并行中 > 0) {
+        /* 并行块里（或已在收）：这一趟不扫栈，记下请求，等 join 完由主线程补 */
+        if (zy_栈底 && zy_并行中 > 0) zy_该收 = 1;
+        zy_堆解();
+        return;
+    }
     zy_在收 = 1;
 
     size_t n = 0;
     for (size_t i = 0; i < zy_表容; i++)
         if (zy_表[i].p) n++;
-    if (n == 0) { zy_在收 = 0; return; }
+    if (n == 0) { zy_在收 = 0; zy_该收 = 0; zy_堆解(); return; }
 
     zy_块 *块们 = (zy_块 *)zy_原malloc(n * sizeof(zy_块));
     size_t k = 0;
@@ -270,6 +326,8 @@ ZY_不内联 static void zy_回收(void) {
     zy_原free(标);
     zy_原free(块们);
     zy_在收 = 0;
+    zy_该收 = 0;
+    zy_堆解();
 }
 
 #define malloc zy_分配
@@ -308,8 +366,8 @@ static const char *zy_文持(const char *s) {
 }
 
 static const char *zy_错文(zy_错 *e) {
-    static char 轮[4][420];
-    static int 序 = 0;
+    static ZY_线程局部 char 轮[4][420];   /* 并行块里几条线程同时转文本，池子必须各是各的 */
+    static ZY_线程局部 int 序 = 0;
     char *s = 轮[序++ & 3];
     if (!e) return "<错误>";
     snprintf(s, sizeof 轮[0], "<错误 %s：%s>",
@@ -407,23 +465,51 @@ static int zy_错误是(const char *名) {
  * 只用一个 static 缓冲会互相覆盖，所以给 N 个槽轮着用。 */
 #define ZY_文本槽 32
 static const char *zy_整文本(int64_t v) {
-    static char 池[ZY_文本槽][32];
-    static int 位 = 0;
+    static ZY_线程局部 char 池[ZY_文本槽][32];
+    static ZY_线程局部 int 位 = 0;
     char *b = 池[位];
     位 = (位 + 1) % ZY_文本槽;
     snprintf(b, 32, "%lld", (long long)v);
     return b;
 }
 
+/* 小数转文本：口径必须和解释器（Python 的 repr）逐字一致。
+ * 0.12.39 之前这里用 %.15g，于是 `显示 0.1 + 0.2` 解释器打 0.30000000000000004、
+ * 原生打 0.3 —— 同一份程序两边输出不一样，比数字丑一点严重得多。
+ * 现在走「最短往返」：从 1 位有效数字往上试，第一个能原样读回来的就是它，
+ * 和 Python 挑有效位数的规则一样；再按 Python 的排版规则决定定点还是指数
+ * （指数 < -4 或 >= 16 用 e 写法，其余定点，整数值补 .0）。 */
 static const char *zy_小数文本(double v) {
-    static char 池[ZY_文本槽][64];
-    static int 位 = 0;
+    static ZY_线程局部 char 池[ZY_文本槽][64];
+    static ZY_线程局部 int 位 = 0;
     char *b = 池[位];
     位 = (位 + 1) % ZY_文本槽;
-    if (v == (double)(int64_t)v && fabs(v) < 1e15) {
-        snprintf(b, 64, "%lld.0", (long long)v);
+    if (v != v) { snprintf(b, 64, "nan"); return b; }              /* nan */
+    if (v > 1.7976931348623157e308 || v < -1.7976931348623157e308) {
+        snprintf(b, 64, v > 0 ? "inf" : "-inf");
+        return b;
+    }
+    char 试[48];
+    int p = 17, 命中 = 0, i;
+    for (i = 1; i <= 17; i++) {
+        snprintf(试, sizeof 试, "%.*e", i - 1, v);
+        if (strtod(试, NULL) == v) { p = i; 命中 = 1; break; }
+    }
+    if (!命中) p = 17;
+    snprintf(试, sizeof 试, "%.*e", p - 1, v);
+    const char *指 = strchr(试, 'e');
+    if (!指) 指 = strchr(试, 'E');
+    int e10 = 指 ? atoi(指 + 1) : 0;
+    if (e10 < -4 || e10 >= 16) {
+        snprintf(b, 64, "%.*e", p - 1, v);        /* 1e-06 / 1.5e+20 */
     } else {
-        snprintf(b, 64, "%.15g", v);
+        int 位小数 = (p - 1) - e10;
+        if (位小数 < 0) 位小数 = 0;
+        snprintf(b, 64, "%.*f", 位小数, v);       /* 0.1 / 120.0 */
+        if (!strchr(b, '.')) {
+            size_t L = strlen(b);
+            if (L + 3 < 64) { b[L] = '.'; b[L + 1] = '0'; b[L + 2] = 0; }
+        }
     }
     return b;
 }
@@ -446,7 +532,7 @@ static inline int64_t zy_整除(int64_t a, int64_t b) {
 static inline void zy_界(int64_t v, int64_t 下, int64_t 上, const char *名) {
 #ifdef ZY_严格限制
     if (v < 下 || v > 上) {
-        static char zy_界缓[256];
+        static ZY_线程局部 char zy_界缓[256];
         snprintf(zy_界缓, sizeof zy_界缓,
                  "值域越界：%s = %lld，允许 [%lld, %lld]",
                  名, (long long)v, (long long)下, (long long)上);
@@ -1826,7 +1912,7 @@ static const char *zy_百分比(double v) {
 #define ZY_建一层(p) mkdir(p, 0777)
 #endif
 
-static char zy_时缓冲[256];
+static ZY_线程局部 char zy_时缓冲[256];
 static zy_列表 *zy_参数缓存 = NULL;
 
 /* 运行库自身持有的堆指针：登记成根，否则会被当成垃圾清掉 */
@@ -2382,7 +2468,7 @@ static int zy_是目录(const char *路径) {
 }
 
 static const char *zy_当前目录(void) {
-    static char 缓冲[1024];
+    static ZY_线程局部 char 缓冲[1024];
     if (!getcwd(缓冲, sizeof 缓冲)) 缓冲[0] = 0;
     return 缓冲;
 }
@@ -3863,7 +3949,7 @@ static int64_t zy_周期计数(void) {
 /* CPU 厂商串（GenuineIntel / AuthenticAMD），取不到就是空串 */
 static const char *zy_厂商串(void) {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
-    static char 出[13];
+    static ZY_线程局部 char 出[13];
     if (!出[0]) {
         unsigned a, b, c, d;
         __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
@@ -3957,6 +4043,17 @@ static void zy_打印行(const char *s) {
 }
 #endif
 
+/* 所有分片线程都 join 完：把并行期间攒下的回收请求补做一次。
+   此刻只剩主线程一条栈，保守扫描的区间 [&我, zy_栈底] 是连续的。 */
+static void 收尾补收(void) {
+    int 补 = 0;
+    zy_堆加();
+    if (zy_并行中 > 0) zy_并行中--;
+    if (zy_并行中 == 0 && zy_该收) { 补 = 1; zy_该收 = 0; }
+    zy_堆解();
+    if (补) zy_回收();
+}
+
 /* ---- 分片并行 ---- */
 typedef void (*zy_分片)(int64_t 起, int64_t 止);
 typedef struct { zy_分片 f; int64_t 起; int64_t 止; } zy_片环;
@@ -3992,6 +4089,7 @@ static void zy_并行(zy_分片 f, int64_t 总) {
 #else
     pthread_t 手[ZY_最多线];
 #endif
+    zy_堆加(); zy_并行中++; zy_堆解();   /* 屏障：这段里线程只记账，不回收 */
     int64_t 段 = 总 / 线, 余 = 总 % 线, 起 = 0;
     int 用 = 0;
     for (int i = 0; i < 线; i++) {
@@ -4018,6 +4116,7 @@ static void zy_并行(zy_分片 f, int64_t 总) {
         if (手[i]) pthread_join(手[i], NULL);
 #endif
     }
+    收尾补收();
 }
 
 /* ---- 带线程号的并行（归约用）----
@@ -4082,6 +4181,7 @@ static int zy_并行带(zy_分片带线 f, int64_t 总) {
         if (手[i]) pthread_join(手[i], NULL);
 #endif
     }
+    收尾补收();
     return 用;
 }
 
