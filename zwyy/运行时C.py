@@ -347,6 +347,8 @@ static char *zy_拼(const char *a, const char *b) {
 typedef struct zy_错 {
     char 描述[256];      /* 自带缓冲区：抛错时拷进来，不会指向别人的栈 */
     char 类型名[64];
+    char 码[16];         /* ZYxxxx：由 错误.py 的 码条目 生成，和解释器同一张表 */
+    char 提示[256];      /* 归类和输出都要用：有些码只靠提示里的关键词才认得出来 */
     char 位置[96];
     struct zy_错 *原因;
 } zy_错;
@@ -412,14 +414,32 @@ static int zy_行 = 0;
 static const char *zy_文件 = "";
 
 static void zy_致命(const char *消息);   /* 下面的除法、取模、断言都要用 */
+static void zy_致命提示(const char *消息, const char *提示);
+
+/* 归类表的实现在生成代码里（由 zwyy/错误.py 的 码条目 直接生成，
+   这里只留原型：C 后端不手抄第二份关键词）。 */
+static const char *zy_归类码(const char *类型名, const char *描述);
 
 static zy_错 zy_新错(const char *描述, const char *类型名, const char *位置) {
     zy_错 e;
     memset(&e, 0, sizeof e);
     snprintf(e.描述, sizeof e.描述, "%s", 描述 ? 描述 : "");
     snprintf(e.类型名, sizeof e.类型名, "%s", 类型名 ? 类型名 : "错误");
+    snprintf(e.码, sizeof e.码, "%s", zy_归类码(e.类型名, e.描述));
     snprintf(e.位置, sizeof e.位置, "%s", 位置 ? 位置 : "");
     e.原因 = NULL;
+    return e;
+}
+
+/* 带提示的构造：归类时「消息 + 提示」一起看，和解释器 `归类码(类别, 消息, 提示)` 一致 */
+static zy_错 zy_新错提示(const char *描述, const char *类型名, const char *位置,
+                        const char *提示) {
+    zy_错 e;
+    char 全文[600];
+    snprintf(全文, sizeof 全文, "%s %s", 描述 ? 描述 : "", 提示 ? 提示 : "");
+    e = zy_新错(描述, 类型名, 位置);
+    snprintf(e.码, sizeof e.码, "%s", zy_归类码(类型名, 全文));
+    snprintf(e.提示, sizeof e.提示, "%s", 提示 ? 提示 : "");
     return e;
 }
 
@@ -437,9 +457,10 @@ static void zy_出栈(void) {
 __attribute__((noreturn)) static void zy_抛(zy_错 *错) {
     zy_错误 = *错;
     if (!zy_框栈) {
-        fprintf(stderr, "幼雅 未捕获的错误 [%s] %s%s%s\n",
-                错->类型名, 错->描述,
+        fprintf(stderr, "幼雅 未捕获的错误 [%s]〔%s〕 %s%s%s\n",
+                错->类型名, 错->码, 错->描述,
                 错->位置[0] ? "  @" : "", 错->位置);
+        if (错->提示[0]) fprintf(stderr, "  提示：%s\n", 错->提示);
         for (int i = zy_栈顶 - 1; i >= 0; i--) {
             fprintf(stderr, "  在 %s 里\n", zy_栈名[i]);
         }
@@ -484,9 +505,12 @@ static const char *zy_小数文本(double v) {
     static ZY_线程局部 int 位 = 0;
     char *b = 池[位];
     位 = (位 + 1) % ZY_文本槽;
-    if (v != v) { snprintf(b, 64, "nan"); return b; }              /* nan */
+    /* 非有限值先说人话：解释器那边 `显示` 打「非数」「无穷大」「负无穷大」，
+     * 这里必须一样。0.12.51 之前解释器在 inf/nan 上直接抛 Python 异常、
+     * 原生这边打 inf/nan，两边都算不上「中文报错」。 */
+    if (v != v) { snprintf(b, 64, "非数"); return b; }
     if (v > 1.7976931348623157e308 || v < -1.7976931348623157e308) {
-        snprintf(b, 64, v > 0 ? "inf" : "-inf");
+        snprintf(b, 64, v > 0 ? "无穷大" : "负无穷大");
         return b;
     }
     char 试[48];
@@ -575,6 +599,12 @@ static void zy_断言(int 条件, const char *消息) {
     }
 }
 
+static void zy_致命提示(const char *消息, const char *提示) {
+    zy_错 e = zy_新错提示(消息, "运行错误", "", 提示);
+    if (zy_行 > 0) snprintf(e.位置, sizeof e.位置, "%s:%d", zy_文件, zy_行);
+    zy_抛(&e);
+}
+
 static void zy_致命(const char *消息) {
     zy_错 e = zy_新错(消息, "运行错误", "");
     if (zy_行 > 0) snprintf(e.位置, sizeof e.位置, "%s:%d", zy_文件, zy_行);
@@ -593,28 +623,67 @@ static const int zy_溢出允许 = ZY_溢出允许;
 static inline int64_t zy_整加(int64_t a, int64_t b) {
     int64_t r;
     if (__builtin_add_overflow(a, b, &r) && !zy_溢出允许)
-        zy_致命("整数溢出：加法的结果超出 64 位整数范围");
+        zy_致命("整数溢出：超出 64 位整数的范围");
     return r;
 }
 
 static inline int64_t zy_整减(int64_t a, int64_t b) {
     int64_t r;
     if (__builtin_sub_overflow(a, b, &r) && !zy_溢出允许)
-        zy_致命("整数溢出：减法的结果超出 64 位整数范围");
+        zy_致命("整数溢出：超出 64 位整数的范围");
     return r;
 }
 
 static inline int64_t zy_整乘(int64_t a, int64_t b) {
     int64_t r;
     if (__builtin_mul_overflow(a, b, &r) && !zy_溢出允许)
-        zy_致命("整数溢出：乘法的结果超出 64 位整数范围");
+        zy_致命("整数溢出：超出 64 位整数的范围");
     return r;
+}
+
+/* 移位：C 的 `<<` 移进符号位是未定义行为，实测 gcc 给 0——`1 << 63` 会安静地变成 0，
+   而解释器那边报「移位数要在 0~62 之间」。两边都不对：一个给错值、一个不给算。
+   现在统一按解释器的口径：次数必须在 0~62；结果超出 64 位整数范围就报溢出。
+   `--允许溢出` 时不检查，直接按 C 的绕回走（和加减乘的约定一致）。 */
+static inline int64_t zy_左移(int64_t a, int64_t b) {
+    if (b < 0 || b > 62) {
+        char 消息[96];
+        snprintf(消息, sizeof 消息, "移位数要在 0~62 之间，这里是 %lld", (long long)b);
+        zy_致命(消息);
+    }
+    if (!a || !b) return a;
+#if defined(__SIZEOF_INT128__)
+    {
+        __int128 r = ((__int128)a) << b;
+        if ((r > (__int128)INT64_MAX || r < (__int128)INT64_MIN) && !zy_溢出允许)
+            zy_致命("整数溢出：超出 64 位整数的范围");
+        return (int64_t)r;
+    }
+#else
+    return (int64_t)((uint64_t)a << b);   /* 没有 __int128 时不检查，按绕回走 */
+#endif
+}
+
+static inline int64_t zy_右移(int64_t a, int64_t b) {
+    if (b < 0 || b > 62) {
+        char 消息[96];
+        snprintf(消息, sizeof 消息, "移位数要在 0~62 之间，这里是 %lld", (long long)b);
+        zy_致命(消息);
+    }
+    return a >> b;
+}
+
+/* 字面量太大：解释器是运行期报「整数溢出」，这里也得是运行期——
+   构建期拒绝会让同一份源码「解释器能跑、原生版编译都过不去」。 */
+__attribute__((noreturn)) static int64_t zy_整超(const char *文本) {
+    (void)文本;
+    zy_致命("整数溢出：超出 64 位整数的范围");
 }
 
 static int64_t zy_整反(int64_t a) {
     int64_t r;
     if (__builtin_sub_overflow((int64_t)0, a, &r) && !zy_溢出允许)
-        zy_致命("整数溢出：取负超出了 64 位整数范围");
+        zy_致命("整数溢出：超出 64 位整数的范围");
     return r;
 }
 
@@ -701,7 +770,7 @@ static int64_t zy_下界(zy_列表 *l, int64_t i, int 允许末尾) {
         char b[128];
         snprintf(b, sizeof b, "索引 %lld 超出范围（长度 %lld）",
                  (long long)i, (long long)l->n);
-        zy_致命(b);
+        zy_致命提示(b, "幼雅会让越界报错，而不是静默返回空；切片才会自动夹取");
     }
     return i;
 }
@@ -750,7 +819,7 @@ static int64_t zy_整列界(zy_整列 *z, int64_t i) {
         char b[128];
         snprintf(b, sizeof b, "索引 %lld 超出范围（长度 %lld）",
                  (long long)i, (long long)z->n);
-        zy_致命(b);
+        zy_致命提示(b, "幼雅会让越界报错，而不是静默返回空；切片才会自动夹取");
     }
     return i;
 }
@@ -1628,9 +1697,9 @@ static const char *zy_文取(const char *s, int64_t i) {
     if (i < 0) i += n;
     if (i < 0 || i >= n) {
         char m[160];
-        snprintf(m, sizeof m, "文本下标 %lld 超出范围（长度 %lld）",
+        snprintf(m, sizeof m, "索引 %lld 超出范围（长度 %lld）",
                  (long long)i, (long long)n);
-        zy_致命(m);
+        zy_致命提示(m, "幼雅会让越界报错，而不是静默返回空；切片才会自动夹取");
     }
     const unsigned char *p = (const unsigned char *)s + zy_文偏(s, i);
     zy_缓 b = zy_新缓();
@@ -2498,7 +2567,20 @@ static int zy_空文(char c) {
 static int zy_试整值(zy_值 v, int64_t *出) {
     if (v.kind == ZY_整数) { *出 = v.i; return 1; }
     if (v.kind == ZY_布尔) { *出 = v.i ? 1 : 0; return 1; }
-    if (v.kind == ZY_小数) { *出 = (int64_t)v.d; return 1; }
+    if (v.kind == ZY_小数) {
+        /* double → int64 越界在 C 里是未定义行为，实测硬转给的是 INT64_MIN；
+           解释器那边是大整数（1e300 也能算），两边都在「悄悄给错值」。
+           这里按幼雅的 64 位口径当场报错，和解释器同一句话。 */
+        /* 上界用严格小于 2^63：2^63-1 在 double 里存不下，写成 <= 9223372036854775807.0
+           其实就等于 <= 2^63，正好会把「刚好 2^63」这个越界值放进 int64。 */
+        if (!(v.d >= -9223372036854775808.0 && v.d < 9223372036854775808.0)) {
+            char 消息[192];
+            snprintf(消息, sizeof 消息, "整数溢出：超出 64 位整数的范围");
+            zy_致命(消息);
+        }
+        *出 = (int64_t)v.d;
+        return 1;
+    }
     if (v.kind == ZY_文本) {
         const char *s = v.s ? v.s : "";
         char *尾 = NULL;
@@ -2676,6 +2758,13 @@ static void zy_收窄错(zy_值 v, const char *目标) {
     snprintf(消息, sizeof 消息, "%s `%.40s` 不能转成%s", zy_值型名(v),
              zy_值显文(v), 目标);
     zy_致命(消息);
+}
+
+/* 小数 → 整数，带 64 位边界检查（越界报错，不硬转） */
+static inline int64_t zy_小转整(double d) {
+    if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))
+        zy_致命("整数溢出：超出 64 位整数的范围");
+    return (int64_t)d;
 }
 
 static int64_t zy_狭整(zy_值 v) {

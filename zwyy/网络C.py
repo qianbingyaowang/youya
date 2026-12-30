@@ -398,6 +398,47 @@ static void zy_网回(zy_网请 *请, int64_t 状态, const char *类型, const 
     zy_网完(请);
 }
 
+static void zy_网回文件(zy_网请 *请, const char *路径);   /* 定义在下面，这里先声明 */
+
+/* 0.12.47：带根目录的静态文件。越界（..、绝对路径、软链跳出）一律 403，安全是默认。 */
+static void zy_网回静态文件(zy_网请 *请, const char *相对, const char *根) {
+    char 根实[4096], 合[8192], 实[4096];
+    if (!相对) 相对 = "";
+    if (!根 || !*根) 根 = ".";
+#ifdef _WIN32
+    if (!_fullpath(根实, 根, sizeof 根实)) { zy_网回文件(请, 相对); return; }
+#else
+    if (!realpath(根, 根实)) { zy_网回文件(请, 相对); return; }
+#endif
+    {
+        char 净[4096];
+        size_t 我 = 0;
+        const char *p;
+        const char *起;
+        for (p = 相对; *p && 我 < sizeof 净 - 1; p++)
+            净[我++] = (*p == '\\') ? '/' : *p;
+        净[我] = 0;
+        起 = 净;
+        while (*起 == '/') 起++;
+        snprintf(合, sizeof 合, "%s/%s", 根实, 起);
+    }
+#ifdef _WIN32
+    if (!_fullpath(实, 合, sizeof 实)) { zy_网回文件(请, 合); return; }
+#else
+    if (!realpath(合, 实)) { zy_网回文件(请, 合); return; }
+#endif
+    {
+        size_t 根长 = strlen(根实);
+        int 在内 = (strncmp(实, 根实, 根长) == 0)
+                && (实[根长] == '/' || 实[根长] == '\\' || 实[根长] == 0);
+        if (!在内) {
+            zy_网回(请, 403, "text/plain; charset=utf-8", "403 越界了（路径跑出了根目录）");
+            return;
+        }
+    }
+    zy_网回文件(请, 实);
+}
+
 static void zy_网回文(zy_网请 *请, const char *正文) {
     zy_网回(请, 200, "text/plain; charset=utf-8", 正文);
 }

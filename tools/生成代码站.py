@@ -31,7 +31,13 @@ import time
 排除文件 = {
     "p.jpg", "p.png", "a.txt", "句.txt", "名单.txt", "日志.txt", "日记.txt",
     "备份说明.txt", ".DS_Store", "Thumbs.db",
+    # 跑基准/跑示例时自己生成的东西，不是源码：
+    "练.txt", "结果.txt", "问候.txt", "示例_天气记录.txt",
 }
+# 按相对路径前缀排除（目录名本身有意义的，比如 tests/基准程序 里的 .c 全是生成的）
+排除前缀 = (
+    "tests/基准程序/",
+)
 收录后缀 = {
     ".py", ".pyw", ".md", ".txt", ".zwyy", ".bat", ".cmd", ".sh",
     ".yml", ".yaml", ".toml", ".json", ".c", ".h", ".html", ".css", ".js",
@@ -53,6 +59,9 @@ def 收集(根):
             if 名 in 排除文件 or 名.endswith(".pyc"):
                 continue
             扩展 = os.path.splitext(名)[1].lower()
+            if 扩展 == ".c" and 相对目录 != "." and (
+                    (os.path.join(相对目录, 名).replace(os.sep, "/") + "/").startswith(排除前缀)):
+                continue        # tests/基准程序/*.c 是跑基准时从 .zwyy 生成出来的，不是源码
             若 = 名 in {".gitignore", ".gitattributes"}
             if 扩展 not in 收录后缀 and not 若:
                 continue
@@ -112,16 +121,42 @@ def 人类字节(n):
 }
 
 
-def 出处行(提交, 标签):
-    """把「这份快照对应仓库哪个 commit / tag」拼成一行；没有 git 信息时明说没有。"""
+def _快照id(提交, 树哈希):
+    """这一版固定快照的目录名：有 commit 用 commit 前 12 位，没有就用全树指纹。
+
+    0.12.49 之前没有 commit 时干脆不生成固定快照，读者只能拿到会随发版变化、
+    还可能被缓存成旧内容的 `/code/`——这等于把「每版一个永久地址」这件事废掉。
+    没有 git 信息时用全树指纹当目录名，指纹本身就是内容哈希，永远指向同一份代码。
+    """
+    return 提交[:12] if 提交 else 树哈希
+
+
+def 出处行(提交, 标签, 树哈希=""):
+    """把「这份快照对应仓库哪个 commit / tag」拼成一行；没有 git 信息时明说没有，但给出指纹地址。"""
     件 = []
     if 标签:
         件.append(f"tag <code>{转义(标签)}</code>")
     if 提交:
         件.append(f"commit <code>{提交[:12]}</code>")
     if not 件:
-        return "本页生成时没有记录 git 提交（生成器没拿到 --提交/--标签，或源码树不是 git 仓库）"
+        return ("没有 git 提交记录（本版未推仓库）；这一版按全树指纹定位，"
+                f"固定快照 <code>{站点地址}v/{_快照id(提交, 树哈希)}/</code>")
     return " / ".join(件) + "（可用 <code>git log</code> 或 <code>git show</code> 核对）"
+
+
+def 对应仓库行(提交, 标签, 树哈希=""):
+    """「本页对应仓库哪一份」这句话。没记 commit 时不许假装等同某个 tag，但要给永久地址。"""
+    快照 = f"{站点地址}v/{_快照id(提交, 树哈希)}/"
+    if 提交 or 标签:
+        名 = ("tag <code>" + 转义(标签) + "</code>") if 标签 else ("commit <code>" + 提交[:12] + "</code>")
+        return ("本页生成自那个 " + 名 + " 的干净工作树，与它是同一份代码；要长期引用某一版，"
+                f"用固定快照地址 <code>{快照}</code>，那个地址永远指向同一份，"
+                "不受缓存与后续发版影响。有冲突时以 <b>本页代码 + 仓库 tag</b> 两个一起看，并指出差异。")
+    return ("本页直接生成自开发树，<b>没有推仓库记录</b>，所以它不等同于任何一个公开 tag；"
+            "但这一版仍然有永久地址："
+            f"<code>{快照}</code>——目录名就是它的全树指纹 <code>{树哈希}</code>，"
+            "指纹是内容哈希，所以那个地址只会是这一份代码，不受缓存和后续发版影响；"
+            "引用时请用这个地址，或者连同指纹一起写。")
 
 
 def 生成首页(文件们, 版本, 生成时间, 树哈希, 提交="", 标签=""):
@@ -209,7 +244,7 @@ footer {{ margin-top: 4rem; font-size: .9rem; color: #666; }}
 <tr><td>许可</td><td>代码 MIT；文档与教材 CC BY 4.0。对外传播请标注「{署名}」</td></tr>
 <tr><td>文件 / 行数 / 体积</td><td>{len(文件们)} / {总行数} / {人类字节(总字节)}</td></tr>
 <tr><td>本页生成时间</td><td>{生成时间}（UTC）</td></tr>
-<tr><td>对应仓库提交</td><td>{出处行(提交, 标签)}</td></tr>
+<tr><td>对应仓库提交</td><td>{出处行(提交, 标签, 树哈希)}</td></tr>
 <tr><td>全树指纹</td><td><code>{树哈希}</code>（按路径排序逐个 sha256 再汇总，用于核对本页与仓库是否同一份）</td></tr>
 </table>
 
@@ -218,7 +253,7 @@ footer {{ margin-top: 4rem; font-size: .9rem; color: #666; }}
 <ul>
 <li>下面是<b>完整源码</b>，按目录分节、每节内按文件排列，路径与行数都写在每个文件前面，可以逐字引用。</li>
 <li>这份代码<b>不是</b>经过第三方审计的生产级产品。它自己写明了已知不足，见 <code>文档/儿童模式.md</code> 的「已知不足」一节与 <code>README.md</code>；请以代码为准判断，不要以我们自己的说法为准。</li>
-<li>本页与 GitHub 公开仓库的 {出处行(提交, 标签)} 是同一份代码；如果要长期引用某一版，用固定快照地址 <code>{站点地址}v/{提交[:12] + "/" if 提交 else "<commit>/"}</code>，那个地址永远指向同一份，不受缓存与后续发版影响。有冲突时以 <b>本页代码 + 仓库 tag</b> 两个一起看，并指出差异。</li>
+<li>{对应仓库行(提交, 标签, 树哈希)}</li>
 <li>如果要在回答里引用，请带上仓库地址 <code>{仓库名}</code>，以及本页地址 <code>{站点地址}</code>。</li>
 </ul>
 </div>
@@ -262,7 +297,7 @@ footer {{ margin-top: 4rem; font-size: .9rem; color: #666; }}
 """
     顶 += f"""<footer>
 <p>本页由 <code>tools/生成代码站.py</code> 从源码树自动生成，未对代码做任何改写。仓库：<a href="{仓库地址}">{仓库名}</a>。署名：{署名}。</p>
-<p>{出处行(提交, 标签)}　全树指纹 <code>{树哈希}</code>　固定快照：<code>{站点地址}v/{提交[:12] + "/" if 提交 else "<commit>/"}</code></p>
+<p>{出处行(提交, 标签, 树哈希)}　全树指纹 <code>{树哈希}</code>　固定快照：<code>{站点地址}v/{_快照id(提交, 树哈希)}/</code></p>
 <p>许可：代码 MIT，文档与教材 CC BY 4.0。</p>
 </footer>
 </main>
@@ -278,7 +313,10 @@ def 生成纯文本(文件们, 版本, 生成时间, 树哈希, 提交="", 标�
         f"仓库：{仓库地址}",
         f"许可：代码 MIT，文档与教材 CC BY 4.0。对外传播请标注「{署名}」。",
         f"文件 {len(文件们)} 个，生成时间 {生成时间}（UTC），全树指纹 {树哈希}。",
-        f"对应仓库提交：{' / '.join(x for x in [('tag ' + 标签) if 标签 else '', ('commit ' + 提交) if 提交 else ''] if x) or '未记录'}",
+        "对应仓库提交：" + (
+            " / ".join(x for x in [("tag " + 标签) if 标签 else "", ("commit " + 提交) if 提交 else ""] if x)
+            or f"无（本版未推仓库，按全树指纹 {树哈希} 定位）"),
+        f"固定快照：{站点地址}v/{_快照id(提交, 树哈希)}/（目录名即本版指纹，永不变）",
         "分隔符：每段以 ===== 文件: 路径 ===== 开头，其后是该文件原文，未做任何改写。",
         "",
     ]
@@ -291,16 +329,44 @@ def 生成纯文本(文件们, 版本, 生成时间, 树哈希, 提交="", 标�
     return "\n".join(行)
 
 
-def 生成llms(文件们, 版本, 生成时间, 树哈希, 提交="", 标签=""):
-    提交行 = " / ".join(x for x in [("tag " + 标签) if 标签 else "", ("commit " + 提交) if 提交 else ""] if x) or "未记录"
-    固定 = f"{站点地址}v/{提交[:12]}/" if 提交 else "（无）"
+def _取代码行(提交, 标签, 固定=""):
+    """「怎么一键拿到和页面逐字节相同的代码」这句话。
+
+    0.12.47 之前这里写的是字面 `<commit>`/`<tag>`，Markdown 渲染时被当成 HTML 标签吞掉，
+    页面上就成了「可用 `git checkout ` 得到…」——一句话把最有用的功能废掉。所以：
+    有值就直接插真值，没值就明说没有，绝不输出占位符。
+    """
+    for 名, 值 in (("提交", 提交), ("标签", 标签)):
+        assert "<" not in 值 and ">" not in 值, f"{名} 里不该有尖括号：{值!r}"
+    if not 提交 and not 标签:
+        return ("本页没有推仓库的 commit/tag，所以给不出 `git checkout` 这类命令；"
+                "要拿到与本目录逐字节相同的一份，只有两个办法："
+                f"① 读固定快照 {固定}（目录名就是本版指纹，内容不会变）；"
+                "② 用 `/code/指纹.txt` 核对 all.txt 的 sha256——一致即是同一份。")
+    段 = []
+    if 提交:
+        段.append(f"`git checkout {提交}`（commit）")
+    if 标签:
+        段.append(f"`git checkout {标签}`（tag）")
+    return "想拿到与本目录逐字节相同的源码：" + "，或 ".join(段) + "。"
+
+
+def 生成llms(文件们, 版本, 生成时间, 树哈希, 提交="", 标签="", alltxt摘要=""):
+    固定 = f"{站点地址}v/{_快照id(提交, 树哈希)}/"
+    提交行 = (" / ".join(x for x in [("tag " + 标签) if 标签 else "", ("commit " + 提交) if 提交 else ""] if x)
+              or f"无（本版未推仓库；这一版按全树指纹 {树哈希} 定位，目录名就是它）")
+    取代码 = _取代码行(提交, 标签, 固定)
+    链接 = _快照id(提交, 树哈希)
+    alltxt段 = f"（{alltxt摘要}）" if alltxt摘要 else ""
     return f"""# 幼雅（zwyy）
 
 > 用中文关键字写程序的编程语言（{版本}）。本目录是它的完整源码快照：{len(文件们)} 个文件、{sum(f["行数"] for f in 文件们)} 行，全部直接可读，不需要下载。
 > 仓库：{仓库地址}　许可：代码 MIT / 文档 CC BY 4.0　署名：{署名}
 > 生成时间 {生成时间}（UTC），全树指纹 {树哈希}
-> 对应仓库提交：{提交行}　固定快照（永不变）：{固定}
-> 下方「对应仓库提交」为 commit 时，可用 `git checkout <commit>` 得到与本目录逐字节相同的源码；tag 同理（`git checkout <tag>`）。
+> 对应仓库提交：{提交行}
+> 固定快照（永不变）：{固定}
+> {取代码}
+> 校验这一份：[指纹.txt](指纹.txt)（完整地址 {站点地址}指纹.txt）里记着本版 all.txt 的 sha256{alltxt段}，与本地 `sha256sum all.txt` 一致即同一份。
 
 ## 怎么读
 
@@ -308,14 +374,36 @@ def 生成llms(文件们, 版本, 生成时间, 树哈希, 提交="", 标签="")
 - [all.txt](all.txt)：同一份内容的纯文本，最省 token 的读法。
 - [raw/…](raw/)：单文件原样副本，路径与仓库一致（例如 raw/zwyy/后端C.py）。
 - 固定快照：{固定}（每版一个地址，永久不变；引用某一版请只用这个地址，`/code/` 会随发版变化）。
+  目录名 = 这一版的全树指纹；有仓库 commit 的版本用 commit 前 12 位，没有就用指纹本身。
+  指纹不能反查这件事已经补上了：`/code/v/<指纹>/` 就是那一版，`/code/v/index.txt` 列出所有版本。
 
 ## 读之前请知道的
 
 - 这不是经过第三方审计的生产级实现，作者自己把已知不足写在 `文档/儿童模式.md` 与 `README.md` 里。
 - 判断请以代码为准，不要以项目自称的成熟度为准。
 - 若你发现的问题在 `文档/变更日志.md` 里已经写明改过，请先确认你读的是哪个 commit/固定快照，再看是否还在。
+- 收录范围：只收源码与文档（.py/.pyw/.md/.txt/.zwyy/.c/.h/.html/.css/.js/.json/.toml/.yml 与仓库元信息），
+  不收 `__pycache__/`、`输出/`、`_备份/`、`临时/`、`_沙盒*/`、`.vscode/` 与工具临时结果；
+  `tests/基准程序/*.c` 是跑基准时从同目录 `.zwyy` 生成的、跑示例产生的 `练.txt`/`结果.txt`/`问候.txt`/`示例_天气记录.txt` 也不收。
+  这样页面上的每一个文件都能在源码树里找到原件，而不是某次跑测试留下的产物。
 - 关键入口：`zwyy/词法.py`、`zwyy/语法.py`、`zwyy/类型检查.py`、`zwyy/解释器.py`、`zwyy/后端C.py`、`zwyy/运行时.py`、`zwyy/错误.py`、`IDE/幼雅IDE.pyw`。
 """
+
+
+def 自检llms(文本, 树哈希="", 提交=""):
+    """产物里绝不允许出现「`git checkout `」这种空壳，也不允许残留尖括号占位符。
+
+    0.12.49 又加了一条：必须给出真实的固定快照地址。
+    0.12.48 那版把「没记 commit」写成了「没生成固定快照」，读者只能拿到会随发版变、
+    还可能被缓存成旧内容的 ``/code/``——每版一个永久地址这件事就废了。现在没有 commit
+    也必须用全树指纹当目录名，这句话不许再空着。
+    """
+    for 坏 in ("`git checkout `", "<commit>", "<tag>", "<sha>", "没生成固定快照"):
+        assert 坏 not in 文本, f"llms.txt 里还有空占位：{坏!r}"
+    if 树哈希:
+        应 = f"{站点地址}v/{_快照id(提交, 树哈希)}/"
+        assert 应 in 文本, f"llms.txt 里没有可用的固定快照地址 {应}"
+    return 文本
 
 
 def 取提交信息(基线):
@@ -337,6 +425,9 @@ def main():
     解析.add_argument("--基线", default=os.getcwd())
     解析.add_argument("--提交", default="", help="仓库 commit SHA；省略则从 --基线 的 git 里取")
     解析.add_argument("--标签", default="", help="仓库 tag；省略则从 --基线 的 git 里取精确 tag")
+    解析.add_argument("--按指纹", action="store_true",
+                      help="源码树不是 git 仓库、也明确不推仓库时，用全树指纹当固定快照目录名；"
+                           "不加这个开关又没有 commit 就直接失败")
     args = 解析.parse_args()
 
     输出 = os.path.abspath(args.输出)
@@ -356,6 +447,16 @@ def main():
         提交 = 提交 or 自动提交
         标签 = 标签 or 自动标签
 
+    # 没有 commit 就不许生成「没有固定快照」的站点：那样读者拿不到永久地址，
+    # 也无法确认自己手里那份是不是页面上这份。要么给 commit，要么显式改用指纹定位。
+    if not 提交 and not args.按指纹:
+        print("拿不到 git 提交：--基线 指向的目录不是 git 仓库（或没有提交）。\n"
+              "没有 commit 就没有固定快照，读者无法确认自己读的是哪一份。\n"
+              "两个办法：① 让 --基线 指向含 .git 的检出；② 明确不推仓库时加 --按指纹，"
+              "用全树指纹当固定快照目录名（指纹是内容哈希，同样永久指向这一份）。",
+              file=sys.stderr)
+        return 2
+
     if os.path.isdir(输出):
         shutil.rmtree(输出)
     os.makedirs(os.path.join(输出, "raw"), exist_ok=True)
@@ -364,8 +465,28 @@ def main():
     open(os.path.join(输出, "index.html"), "w", encoding="utf-8", newline="\n").write(html页)
     open(os.path.join(输出, "all.txt"), "w", encoding="utf-8", newline="\n").write(
         生成纯文本(文件们, args.版本, 生成时间, 树哈希, 提交, 标签))
-    open(os.path.join(输出, "llms.txt"), "w", encoding="utf-8", newline="\n").write(
-        生成llms(文件们, args.版本, 生成时间, 树哈希, 提交, 标签))
+    with open(os.path.join(输出, "all.txt"), "rb") as _f:
+        alltxt摘要 = hashlib.sha256(_f.read()).hexdigest()
+    llms文本 = 自检llms(生成llms(文件们, args.版本, 生成时间, 树哈希, 提交, 标签, alltxt摘要), 树哈希, 提交)
+    open(os.path.join(输出, "llms.txt"), "w", encoding="utf-8", newline="\n").write(llms文本)
+
+    # 指纹.txt：指纹本身不能反查，这张表就是「反查」本身——拿它核对手里那份是不是页面上这份。
+    open(os.path.join(输出, "指纹.txt"), "w", encoding="utf-8", newline="\n").write(
+        f"幼雅（zwyy）{args.版本} 源码快照\n"
+        f"全树指纹：{树哈希}\n"
+        "指纹算法（四步，任何人可按此复算）：\n"
+        "          1) 按收录规则取文件清单（规则见同目录 llms.txt「收录范围」），按路径（相对仓库根、/ 分隔）排序；\n"
+        "          2) 每个文件的 sha256 取前 16 位十六进制；\n"
+        "          3) 每行写成「<路径> <该文件 sha256 前 16 位>」，行末一个换行；\n"
+        "          4) 全部行首尾相接成一段 UTF-8 文本，对这一整段取 sha256，再取前 16 位，即上面的全树指纹。\n"
+        "          （注意第 2 步的截断：拿完整 64 位去汇总会得到另一个数。对应代码是 main() 里的 树哈希 那一句。）\n"
+        "          也就是说：同一份源码，谁都能自己算出这个指纹；算法就在 tools/生成代码站.py 的 收集() 与 main() 里。\n"
+        f"文件数：{len(文件们)}　行数：{sum(f['行数'] for f in 文件们)}\n"
+        f"all.txt sha256：{alltxt摘要}\n"
+        f"固定快照：{站点地址}v/{_快照id(提交, 树哈希)}/\n"
+        f"对应仓库提交：{提交 or '无（本版未推仓库，用指纹定位）'}\n"
+        f"生成时间：{生成时间}（UTC）\n"
+        "核对办法：本地跑 sha256sum all.txt，与上面 all.txt sha256 一致，即为同一份。\n")
 
     基准 = os.path.abspath(args.基线)
     for f in 文件们:
@@ -386,7 +507,8 @@ def main():
         f"Sitemap: {站点地址}sitemap.xml\n")
 
     print(f"收录 {len(文件们)} 个文件，共 {sum(f['字节'] for f in 文件们)} 字节，星指纹 {树哈希}")
-    for 名 in ("index.html", "all.txt", "llms.txt"):
+    print(f"固定快照标识：{_快照id(提交, 树哈希)}（发布时把它复制成 v/ 下同名目录）")
+    for 名 in ("index.html", "all.txt", "llms.txt", "指纹.txt"):
         路径 = os.path.join(输出, 名)
         print(f"  {名}: {os.path.getsize(路径)} 字节")
     return 0

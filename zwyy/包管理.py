@@ -18,11 +18,14 @@ import json
 import os
 import re
 import shutil
+import socket
 import tempfile
 import urllib.request
 import zipfile
 
 依赖目录名 = "依赖"
+# 直链下载的上限：一个指向大文件的地址不能把磁盘写满。
+包大小上限 = 200 * 1024 * 1024
 清单名 = "幼雅包.zwyy"
 清单别名们 = ("幼雅包.zwyy", "包.zwyy", "包.json")
 锁名 = "锁.zwyy"
@@ -87,10 +90,11 @@ def 读清单(目录):
             "版本": 原.get("版本") or 原.get("version") or "0.1.0",
             "说明": 原.get("说明") or 原.get("description") or "",
             "入口": 原.get("入口") or 原.get("entry") or "",
+            "校验": 原.get("校验") or 原.get("sha256") or 原.get("checksum") or "",
             "依赖": [],
             "清单": 路,
         }
-    出 = {"名称": "", "版本": "0.1.0", "说明": "", "入口": "", "依赖": [], "清单": 路}
+    出 = {"名称": "", "版本": "0.1.0", "说明": "", "入口": "", "校验": "", "依赖": [], "清单": 路}
     try:
         with open(路, encoding="utf-8") as f:
             行们 = f.read().splitlines()
@@ -109,6 +113,8 @@ def 读清单(目录):
                 出["说明"] = 值
             elif 键 in ("入口", "entry"):
                 出["入口"] = 值
+            elif 键 in ("校验", "校验和", "sha256", "checksum"):
+                出["校验"] = 值.lstrip("sha256:").strip()
             continue
         m = 依赖行.match(干净)
         if m:
@@ -159,7 +165,7 @@ def _解依赖(文本):
     return {"名": 名, "约束": 约束, "本地": False, "路径": ""}
 
 
-def 写清单(目录, 名称, 版本="0.1.0", 说明="", 入口="", 依赖=None):
+def 写清单(目录, 名称, 版本="0.1.0", 说明="", 入口="", 依赖=None, 校验=""):
     os.makedirs(目录, exist_ok=True)
     入口 = 入口 or f"{名称}.zwyy"
     行们 = [f"# {名称} · 幼雅包清单",
@@ -170,6 +176,8 @@ def 写清单(目录, 名称, 版本="0.1.0", 说明="", 入口="", 依赖=None)
     if 说明:
         行们.append(f'包 说明 = "{说明}"')
     行们.append(f'包 入口 = "{入口}"')
+    if 校验:
+        行们.append(f'包 校验 = "sha256:{str(校验).lstrip("sha256:").strip()}"')
     if 依赖:
         行们.append("")
         for 项 in 依赖:
@@ -323,6 +331,48 @@ def 新建(名, 根=None, 版本="0.1.0", 说明="一个幼雅包"):
     return 0
 
 
+# ─────────────────────────── 校验和 ───────────────────────────
+
+清单文件名们 = (清单名,) + tuple(名 for 名 in 清单别名们 if 名 != 清单名)
+
+
+def 目录指纹(目录):
+    """整包指纹：按路径排序，把「相对路径 + 文件字节」逐个喂进 sha256。
+
+    清单文件自己不算进去（否则校验和会引用它自己，永远对不上）。
+    """
+    import hashlib
+    h = hashlib.sha256()
+    for 当前, 子, 文件 in os.walk(目录):
+        子[:] = sorted(d for d in 子 if d not in (".git", "__pycache__"))
+        for 名 in sorted(文件):
+            if 名 in 清单文件名们:
+                continue
+            全 = os.path.join(当前, 名)
+            相 = os.path.relpath(全, 目录).replace(os.sep, "/")
+            h.update(相.encode("utf-8"))
+            with open(全, "rb") as f:
+                for 块 in iter(lambda: f.read(1 << 20), b""):
+                    h.update(块)
+    return "sha256:" + h.hexdigest()
+
+
+def 算校验(目录):
+    """算整包指纹（清单文件本身不计入）。写清单时把这个值填进 校验 字段。"""
+    return 目录指纹(目录)
+
+
+def 核对校验(目录, 清单):
+    """返回 (是否通过, 期望, 实际)。清单没有校验字段时一律通过（老包照装）。"""
+    期望 = str((清单 or {}).get("校验") or "").strip()
+    if not 期望:
+        return True, "", ""
+    if not 期望.startswith("sha256:"):        # 清单里可能只存了裸的十六进制
+        期望 = "sha256:" + 期望.lstrip("sha256:")
+    实际 = 目录指纹(目录)
+    return 实际 == 期望, 期望, 实际
+
+
 # ─────────────────────────── 添加 / 安装 ───────────────────────────
 
 def _取压缩包(源):
@@ -332,10 +382,26 @@ def _取压缩包(源):
         临时 = tempfile.mkdtemp(prefix="zy_pkg_")
         目标 = os.path.join(临时, "包.zip")
         print(f"下载 {源} …")
-        with urllib.request.urlopen(源, timeout=60) as r, open(目标, "wb") as f:
-            shutil.copyfileobj(r, f)
+        try:
+            _流式下载(源, 目标)
+        except (TimeoutError, socket.timeout):
+            raise OSError(f"等太久没回应（超过 60 秒）：{源}")
         return 目标, True
     raise FileNotFoundError(f"既不是本地文件也不是网址：{源}")
+
+
+def _流式下载(源, 目标):
+    """边收边写，超 `包大小上限` 就停。0.12.48：超时单独处理，别只报个 timed out。"""
+    已下 = 0
+    with urllib.request.urlopen(源, timeout=60) as r, open(目标, "wb") as f:
+        while True:
+            块 = r.read(1 << 20)
+            if not 块:
+                break
+            已下 += len(块)
+            if 已下 > 包大小上限:
+                raise OSError(f"包太大了（超过 {包大小上限 // (1024 * 1024)}MB），不装了")
+            f.write(块)
 
 
 def 添加(源, 名=None, 根=None):
@@ -368,6 +434,13 @@ def 添加(源, 名=None, 根=None):
         else:
             名 = 名 or os.path.basename(os.path.normpath(源根))
         清单 = 读清单(源根)
+        通过, 期望, 实际 = 核对校验(源根, 清单)
+        if not 通过:
+            print("包的内容和清单里的校验和对不上，拒绝安装：")
+            print(f"  期望 {期望}")
+            print(f"  实际 {实际}")
+            print("  （要么包被人改过，要么清单里的校验和是旧的；确认无误再重打一次包）")
+            return 1
         名字 = 名 or (清单 or {}).get("名称") or os.path.splitext(os.path.basename(包路径))[0]
         版本 = (清单 or {}).get("版本") or "0.1.0"
         目标 = os.path.join(依赖目录(根), 名字, 版本)

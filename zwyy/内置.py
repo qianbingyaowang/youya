@@ -35,8 +35,11 @@ from .值 import (内置函数, 幼雅函数, 幼雅类, 实例, 模块, 缓冲,
 #             显示 行
 #
 # 流对象自己不持有跨语句的文件句柄：`每个()` 第一次被调时才真读盘，
-# 读完缓存起来，所以「忘了关」也不会漏文件描述符；`关闭()` 把缓存和句柄一起放掉，
+# 只留行列表、不留整份字符串，所以「忘了关」也不会漏文件描述符；`关闭()` 把缓存一起放掉，
 # `使用` 块结束自动调它。
+#
+# 注意它<b>不是</b>逐行流式读：`行们()` 一次读完再 splitlines，内存里是「全部行」。
+# 几 MB 的文本没问题；几百 MB 的日志要自己 `打开` 循环，或先切分文件。
 
 class 读流对象:
     """`文件.打开读取(路径)` 的返回值。"""
@@ -44,6 +47,7 @@ class 读流对象:
     def __init__(self, 路径):
         self.路径 = 路径
         self.内容 = None
+        self.行列表 = None      # 行模式与整串模式分开缓存，别为了给行就多留一整份字符串
         self.已关 = False
 
     # 遍历协议：`遍历 流 中 行`
@@ -53,14 +57,21 @@ class 读流对象:
     def 行们(self):
         if self.已关:
             raise ValueError("这个文件流已经关了")
-        if self.内容 is None:
-            with open(self.路径, "r", encoding="utf-8") as f:
-                self.内容 = f.read()
-        return self.内容.splitlines()
+        # 遍历只要行，就别把整份字符串一直留着：原先是 f.read() 存下来再 splitlines()，
+        # 大文件等于同一份内容常驻两遍（原串 + 行列表）。现在读一次切成行，只留行列表。
+        if self.行列表 is None:
+            if self.内容 is not None:
+                self.行列表 = self.内容.splitlines()
+            else:
+                with open(self.路径, "r", encoding="utf-8") as f:
+                    self.行列表 = f.read().splitlines()
+        return self.行列表
 
     def 全部(self):
         if self.已关:
             raise ValueError("这个文件流已经关了")
+        # 要整串就老老实实读文件：由行列表拼回去会丢掉连续空行与末尾换行，
+        # 「读两次结果一样」的语义就破了。行模式省的是「只要行时多留一份整串」。
         if self.内容 is None:
             with open(self.路径, "r", encoding="utf-8") as f:
                 self.内容 = f.read()
@@ -71,6 +82,7 @@ class 读流对象:
 
     def 关闭(self):
         self.内容 = None
+        self.行列表 = None
         self.已关 = True
         return None
 
@@ -211,7 +223,21 @@ def _整数(I, 参, 标, 节点):
     if isinstance(v, int):
         return v
     if isinstance(v, float):
-        return int(v)
+        # inf / nan 转整数会抛 OverflowError / ValueError，原来直接穿成 Python traceback。
+        if v != v:
+            _错(I, 节点, "「非数」转不成整数", "先判断一下它是不是数字：`甲 等于 甲` 为假就说明是「非数」")
+        if v == float("inf") or v == float("-inf"):
+            _错(I, 节点, f"「{'无穷大' if v > 0 else '负无穷大'}」转不成整数",
+                "先看这个数是怎么来的：除以 0、或者溢出成了「无穷大」，再取整数就没有意义了")
+        结果 = int(v)
+        # 1e300 这类值 int() 得很轻松（Python 是大整数），但幼雅的整数是 64 位——
+        # 以前这里直接返回一个 Python 大整数，而原生端会把 double 硬转成 int64_t，
+        # 给回 INT64_MIN。两边都在「悄悄给一个错值」，不是「报错」。
+        if not (-2 ** 63 <= 结果 <= 2 ** 63 - 1):
+            _错(I, 节点, "整数溢出：超出 64 位整数的范围",
+                f"这里的小数是 {检视(v)}，它比 64 位整数能装下的范围还大；"
+                "确实要大数就先别转整数，或者拆成整数 + 小数两部分")
+        return 结果
     if isinstance(v, str):
         try:
             return int(v.strip())

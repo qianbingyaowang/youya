@@ -23,6 +23,9 @@ from .值 import 内置函数, 模块, 类型名
 from .内置 import _错, _个
 
 
+缓存上限 = 512
+
+
 class 库对象:
     """一个数据库句柄：包着 sqlite3 连接，外加一张「SQL → 游标」缓存。"""
 
@@ -39,6 +42,9 @@ class 库对象:
             self.命中 += 1
             return c
         self.未中 += 1
+        if len(self.缓存) >= 缓存上限:
+            # 拼 SQL 的程序一定会把缓存撑大，撑到上限就丢掉最旧的一条，不封顶迟早吃满内存
+            self.缓存.pop(next(iter(self.缓存)), None)
         c = self.连接.cursor()
         self.缓存[sql] = c
         return c

@@ -12,6 +12,8 @@
 """
 
 import os
+import shutil
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,6 +21,8 @@ import urllib.request
 from .值 import 内置函数, 模块
 
 默认超时 = 10.0
+# `获取` / `发送` 是把响应体读进内存的，必须封顶；要下大文件请用 `下载`（边收边写）。
+默认最多字节 = 64 * 1024 * 1024
 默认头 = {
     "User-Agent": "ZhuYa/0.11.0 (+zwyy; zh-CN)",
     "Accept": "*/*",
@@ -75,7 +79,8 @@ def _头字典(对):
     return 出
 
 
-def _请求(I, 节点, 网址, 头, 数据=None, 方法=None, 超时=默认超时):
+def _请求(I, 节点, 网址, 头, 数据=None, 方法=None, 超时=默认超时,
+          最多字节=默认最多字节):
     if not isinstance(网址, str) or not 网址.strip():
         _错(I, 节点, "网址要写成文本，比如 \"https://example.com\"",
             "先去浏览器里确认这个地址能打开")
@@ -105,11 +110,15 @@ def _请求(I, 节点, 网址, 头, 数据=None, 方法=None, 超时=默认超�
     try:
         上下文 = _取上下文() if 网址.lower().startswith("https://") else None
         with urllib.request.urlopen(请, timeout=超时, context=上下文) as 响:
-            原 = 响.read()
+            原 = 响.read(最多字节 + 1)
+            if len(原) > 最多字节:
+                _错(I, 节点,
+                    f"响应太大（超过 {最多字节 // 1024 // 1024} MB）：{网址}",
+                    "要下大文件请用 `网络.下载`，它会边收边写，不会把整份塞进内存")
             状态 = 响.status
             头对 = 响.headers
     except urllib.error.HTTPError as e:
-        原 = e.read()
+        原 = e.read(最多字节 + 1)
         状态 = e.code
         头对 = e.headers
     except urllib.error.URLError as e:
@@ -132,7 +141,7 @@ def _请求(I, 节点, 网址, 头, 数据=None, 方法=None, 超时=默认超�
                 "③ 确认是不是对方证书过期了")
         else:
             _错(I, 节点, f"请求失败：{文}", f"网址：{网址}")
-    except TimeoutError:
+    except (TimeoutError, socket.timeout):    # 3.9 上 urllib 抛的是 socket.timeout
         _错(I, 节点, f"等太久没回应（超过 {超时} 秒）：{网址}")
     try:
         文本 = 原.decode("utf-8")
@@ -154,7 +163,8 @@ def _模块网络(I):
         网址 = 参[0] if len(参) > 0 else ""
         头 = 参[1] if len(参) > 1 else None
         超时 = 标.get("超时", 默认超时)
-        return _请求(I2, 节点, 网址, 头, None, "GET", 超时)
+        最多 = 标.get("最多字节", 默认最多字节)
+        return _请求(I2, 节点, 网址, 头, None, "GET", 超时, 最多)
 
     def 发送(I2, 参, 标, 节点):
         网址 = 参[0] if len(参) > 0 else ""
@@ -162,7 +172,8 @@ def _模块网络(I):
         方法 = 参[2] if len(参) > 2 else None
         头 = 参[3] if len(参) > 3 else None
         超时 = 标.get("超时", 默认超时)
-        return _请求(I2, 节点, 网址, 头, 数据, 方法, 超时)
+        最多 = 标.get("最多字节", 默认最多字节)
+        return _请求(I2, 节点, 网址, 头, 数据, 方法, 超时, 最多)
 
     def 下载(I2, 参, 标, 节点):
         网址 = 参[0] if len(参) > 0 else ""
@@ -171,15 +182,19 @@ def _模块网络(I):
         目录 = os.path.dirname(os.path.abspath(保存到)) if 保存到 else ""
         if 目录 and not os.path.isdir(目录):
             os.makedirs(目录, exist_ok=True)
-        # 下载要原样字节，不收文本
+        # 下载要原样字节，不收文本。证书上下文必须和 `获取` 走同一套，
+        # 否则文档里那句「设 ZWYY_不验证书=1 就能过」对下载是空话。
+        上下文 = _取上下文() if 网址.lower().startswith("https://") else None
         请 = urllib.request.Request(网址, headers=dict(默认头), method="GET")
         try:
-            with urllib.request.urlopen(请, timeout=超时) as 响2:
-                原 = 响2.read()
+            # 边收边写：4GB 的文件就是 4GB 的硬盘，而不是 4GB 的内存
+            with urllib.request.urlopen(请, timeout=超时, context=上下文) as 响2, \
+                    open(保存到, "wb") as f:
+                shutil.copyfileobj(响2, f, length=1024 * 1024)
+        except (TimeoutError, socket.timeout):
+            _错(I2, 节点, f"等太久没回应（超过 {超时} 秒）：{网址}")
         except Exception as e:
             _错(I2, 节点, f"下载失败：{e}", f"网址：{网址}")
-        with open(保存到, "wb") as f:
-            f.write(原)
         return 保存到
 
     def 编码参数(I2, 参, 标, 节点):

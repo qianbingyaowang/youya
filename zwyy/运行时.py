@@ -196,6 +196,8 @@ class 环境:
 
 import os as _os
 不快译 = bool(_os.environ.get("ZWYY_NO_FAST"))
+# 快译结果缓存的上限：条目强引用语句列表，不封顶就会在常驻服务里一直长。
+快译表上限 = 4096
 
 
 class _未找到哨兵:
@@ -292,6 +294,15 @@ class 解释器:
         if v is None:
             return "空"
         if isinstance(v, float):
+            # 这里原来先算 int(v) 再比：inf 会抛 OverflowError，nan 会抛 ValueError，
+            # 两个都不在任何 try 里，于是 `显示 小数("inf")` 直接吐一段 Python traceback——
+            # 恰好击穿「报错必须说人话」这条最紧的承诺。先把两种非有限值挑出来。
+            if v != v:                                  # NaN：自己不等于自己
+                return "非数"
+            if v == float("inf"):
+                return "无穷大"
+            if v == float("-inf"):
+                return "负无穷大"
             if v == int(v) and abs(v) < 1e16:
                 return f"{v:.1f}"
             return repr(v)
@@ -399,6 +410,11 @@ class 解释器:
                 print(f"[幼雅·快译] 这段退回解释：{type(错).__name__}: {错}",
                       file=sys.stderr)
             出 = None
+        # 每个条目都强引用着语句列表，所以这些列表永远不会被回收；常驻服务里跑到
+        # 几十万次请求，表就只增不减。给个上限：满了整张清掉——下一次进来重新编译一遍
+        # 只是慢一点，结果不会错。
+        if len(self.快译表) >= 快译表上限:
+            self.快译表.clear()
         self.快译表[键] = (语句列表, 出)
         return 出
 
@@ -1155,7 +1171,9 @@ class 解释器:
         种 = e.种类
 
         if 种 == "常量":
-            return e.值
+            # 字面量也要守 64 位：`显示 9223372036854775808` 以前会安静地打印出来，
+            # 而算术一旦越界就报错——同一个承诺两种执行结果，是用户最难猜到的差别。
+            return self._收整(e.值, e)
 
         if 种 == "标识符":
             v = 环境_.找(e.名)
@@ -1244,19 +1262,25 @@ class 解释器:
 
         if 种 == "一元":
             op = e.op
-            v = self.求值(e.操作数, 环境_)
+            子 = e.操作数
+            if (op == "-" and getattr(子, "种类", None) == "常量"
+                    and type(getattr(子, "值", None)) is int and 子.值 == 2 ** 63):
+                # -9223372036854775808 是合法的 INT64_MIN：把负号并进字面量再检查，
+                # 否则「写出最小整数」这件正当的事会被溢出检查拦住
+                return self._收整(-子.值, e)
+            v = self.求值(子, 环境_)
             if op in ("非", "!"):
                 return not self.要布尔(v, e)
             if op == "-":
                 if isinstance(v, bool) or not isinstance(v, (int, float)):
                     self.运行错(f"「{类型名(v)}」不能取负", e)
-                return -v
+                return self._收整(-v, e)
             if op == "+":
                 return v
             if op == "~":
                 if isinstance(v, bool) or not isinstance(v, int):
                     self.运行错(f"「{类型名(v)}」不能按位取反", e, "`~` 只接受整数")
-                return ~v
+                return self._收整(~v, e)
             self.运行错(f"未知一元运算符 {op}", e)
 
         if 种 == "取成员":
@@ -1847,6 +1871,13 @@ class 解释器:
             "内置模块：" + "、".join(sorted(B.标准库)))
 
 
+# 幼雅 一层函数调用要占好几个 Python 栈帧（求值、调用、执行块各一层），
+# 默认 1000 帧大约只够 120 层幼雅递归——`累(500)` 就会崩成「内部错误」。
+# 这里把上限抬到 10000（约 5000 层幼雅递归），再深的话给出中文报错，
+# 而不是一条 RecursionError traceback。
+递归上限 = 40000
+
+
 def 跑树(树, 文件="", 输出流=None, 错误流=None, 程序参数=None,
          源码="", 提示=None, 调试器=None):
     """执行一棵已经解析好（并且合并过模块）的语法树。"""
@@ -1854,7 +1885,18 @@ def 跑树(树, 文件="", 输出流=None, 错误流=None, 程序参数=None,
     I.行列表 = 源码.replace("\r\n", "\n").split("\n")
     I.提示 = list(提示 or [])
     I.调试器 = 调试器
-    I.执行程序(树)
+    if sys.getrecursionlimit() < 递归上限:
+        sys.setrecursionlimit(递归上限)
+    try:
+        I.执行程序(树)
+    except RecursionError:
+        # 递归爆栈是最容易「看起来像解释器坏了」的一类错误：必须是中文、必须带提示。
+        # 栈已经满了，先退几帧再报，否则 运行错 自己也会被挤爆。
+        sys.setrecursionlimit(递归上限 + 500)
+        I.调用栈 = I.调用栈[-8:]
+        I.运行错("递归太深了（超过调用栈上限）", None,
+                  f"幼雅 的每层调用要占约 6 个 Python 栈帧，当前上限 {递归上限} 帧、约 "\
+                  f"{递归上限 // 6} 层；递归要有终止条件，太深的话改成循环或显式栈")
     return I
 
 

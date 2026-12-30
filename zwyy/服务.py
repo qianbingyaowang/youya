@@ -19,11 +19,20 @@ HTTP 服务是阻塞的：最后一行写服务.HTTP，程序就守在那儿。
 想让它后台跑，用 `服务.后台HTTP(端口, 处理)`，返回的句柄交给 `服务.停(句柄)`。
 """
 
+import os
 import socket
+import sys
 import threading
 
 from .值 import 内置函数, 模块, 类型名
 from .内置 import _错, _个
+
+# 一个连接最多占多久（秒）：连上却不发数据的客户端不能把整个服务占死。
+# 原来 accept 出来的新 socket 没有超时，`nc 127.0.0.1 8080` 就能让服务永久卡死。
+单请求超时 = 30.0
+
+# 请求体上限：请求头有 1MB 上限，正文原来一个上限都没有，慢慢地滴就能把内存吃干。
+请求体上限 = 16 * 1024 * 1024
 
 
 class 监听对象:
@@ -97,7 +106,7 @@ class 请求对象:
     方法都挂成 `内置函数`，这样 `请.路径()` 在解释器里也能直接调。
     """
 
-    def __init__(self, 套接字, 地址):
+    def __init__(self, 套接字, 地址, 读=True):
         self.套接字 = 套接字
         self.地址 = 地址
         self.法 = ""
@@ -106,7 +115,8 @@ class 请求对象:
         self.头文 = ""
         self.体 = ""
         self.已回 = False
-        self._读()
+        if 读:
+            self._读()
         self.路径 = 内置函数("路径", lambda I, 参, 标, n: self.路)
         self.方法 = 内置函数("方法", lambda I, 参, 标, n: self.法)
         self.正文 = 内置函数("正文", lambda I, 参, 标, n: self.体)
@@ -118,6 +128,7 @@ class 请求对象:
         self.回页面 = 内置函数("回页面", self._回页)
         self.回JSON = 内置函数("回JSON", self._回JSON)
         self.回文件 = 内置函数("回文件", self._回文件)
+        self.回静态文件 = 内置函数("回静态文件", self._回静态文件)
         self.关闭 = 内置函数("关闭", self._关闭)
 
     def __repr__(self):
@@ -194,7 +205,7 @@ class 请求对象:
         self.已回 = True
         try:
             self.套接字.sendall(
-                _打包响应(int(状态), str(正文), str(类型)))
+                _打包响应(int(状态), 正文, str(类型)))
         except OSError:
             pass
         try:
@@ -238,13 +249,23 @@ class 请求对象:
                 "txt": "text/plain; charset=utf-8"}.get(
                     后缀, "application/octet-stream")
         try:
-            with open(路, "r", encoding="utf-8", newline="") as f:
+            with open(路, "rb") as f:
                 正文 = f.read()
-        except OSError:
+        except (OSError, ValueError):      # ValueError：路径里有 NUL 之类
             self._发(404, "404 没有这个文件", "text/plain; charset=utf-8")
             return None
         self._发(200, 正文, 类型)
         return None
+
+    def _回静态文件(self, I, 参, 标, n):
+        """`请.回静态文件(相对路径, 根目录)`：越界一律 403，安全是默认，不靠调用方自觉。"""
+        相对 = str(参[0]) if 参 else ""
+        根 = str(参[1]) if len(参) > 1 else "."
+        实, 越界 = _安全路径(根, 相对)
+        if 越界:
+            self._发(403, "403 越界了（路径跑出了根目录）", "text/plain; charset=utf-8")
+            return None
+        return self._回文件(I, [实], 标, n)
 
     def _关闭(self, I, 参, 标, n):
         try:
@@ -279,6 +300,19 @@ def _造监听(端口, 地址):
     return 套
 
 
+def _安全路径(根, 相对):
+    """把「根目录 + 相对路径」归一化，返回 (真实路径, 是否越界)。
+
+    越界判据用 realpath + 前缀带分隔符，`..`、绝对路径、软链跳出都拦得住。
+    """
+    根实 = os.path.realpath(str(根))
+    相对 = str(相对 or "").replace("\\", "/").lstrip("/")
+    实 = os.path.realpath(os.path.join(根实, 相对))
+    if 实 == 根实 or 实.startswith(根实 + os.sep):
+        return 实, False
+    return 实, True
+
+
 def _读请求(套):
     """把一个 HTTP 请求读全：请求行 + 头 + 正文。"""
     数据 = b""
@@ -301,7 +335,15 @@ def _读请求(套):
         if ":" in 行:
             k, _, v = 行.partition(":")
             头[k.strip().lower()] = v.strip()
-    长度 = int(头.get("content-length", "0") or 0)
+    try:
+        长度 = int(头.get("content-length", "0") or 0)
+    except ValueError:
+        长度 = 0                     # 非数字：当没有正文，别让一个坏头崩掉整个请求
+    if 长度 < 0:
+        长度 = 0
+    超限 = 长度 > 请求体上限
+    if 超限:
+        长度 = 0                     # 不读正文，交给上面回 413
     正文 = 余下
     while len(正文) < 长度:
         块 = 套.recv(4096)
@@ -324,6 +366,7 @@ def _读请求(套):
         "参数": 参数,
         "头": 头,
         "正文": 正文[:长度].decode("utf-8", "replace") if 长度 else "",
+        "超限": 超限,
         "地址": "",
     }
 
@@ -331,16 +374,49 @@ def _读请求(套):
 _原因 = {200: "OK", 201: "Created", 204: "No Content", 301: "Moved Permanently",
          302: "Found", 304: "Not Modified", 400: "Bad Request", 401: "Unauthorized",
          403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
+         408: "Request Timeout", 413: "Payload Too Large",
          500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable"}
 
 
 def _打包响应(状态, 正文, 类型="text/plain; charset=utf-8"):
-    体 = 正文.encode("utf-8") if isinstance(正文, str) else str(正文).encode("utf-8")
+    if isinstance(正文, bytes):
+        体 = 正文
+    elif isinstance(正文, str):
+        体 = 正文.encode("utf-8")
+    else:
+        体 = str(正文).encode("utf-8")
     头 = [f"HTTP/1.1 {状态} {_原因.get(状态, 'OK')}",
            f"Content-Type: {类型}",
            f"Content-Length: {len(体)}",
            "Connection: close", "", ""]
     return "\r\n".join(头).encode("utf-8") + 体
+
+
+_钩子 = {}          # _模块服务 初始化时把 _单次处理 注册进来，测试也能替换
+
+
+def _循环体(服务, 处理, I2, 节点, 单次处理=None):
+    """accept → 处理 → 回到 accept。抽成模块级函数，测试才好直接拉起来跑。
+
+    单次处理 为 None 时用 _模块服务 里注册的那个（正常路径）；测试可以塞自己的。
+    """
+    if 单次处理 is None:
+        单次处理 = _钩子.get("单次处理")
+        if 单次处理 is None:
+            raise RuntimeError("服务还没有初始化，_单次处理 没注册上")
+    while not 服务.停标志.is_set():
+        try:
+            套, 址 = 服务.监听.套接字.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        套.settimeout(单请求超时)        # 监听 socket 的超时不会继承给 accept 出来的新 socket
+        try:
+            单次处理(I2, 节点, 套, 址, 处理)
+        except Exception as e:          # 一次请求崩了，不能拖垮整个服务
+            服务.出错 = e
+            print(f"处理请求出错：{type(e).__name__}: {e}", file=sys.stderr)
 
 
 def _模块服务(I):
@@ -464,17 +540,26 @@ def _模块服务(I):
         else:
             状态, 正文, 类型 = 200, str(返回), "text/plain; charset=utf-8"
         try:
-            连.套接字.sendall(_打包响应(int(状态), str(正文), str(类型)))
+            连.套接字.sendall(_打包响应(int(状态), 正文, str(类型)))
         except OSError:
             pass
 
     def _单次处理(I2, 节点, 套, 址, 处理):
-        连 = 连接对象(套, 址)
+        连 = 连接对象(套, 址)      # 请求由下面 _读请求 读，连只负责回写
         try:
-            请求 = _读请求(套)
+            try:
+                请求 = _读请求(套)
+            except socket.timeout:
+                _应答复用函数(I2, 节点, 连,
+                          {"状态": 408, "正文": "408 等太久没收到完整请求"})
+                return
             if 请求 is None:
                 return
             请求["地址"] = f"{址[0]}:{址[1]}"
+            if 请求.get("超限"):
+                _应答复用函数(I2, 节点, 连,
+                          {"状态": 413, "正文": "413 请求体太大（上限 16MB）"})
+                return
             try:
                 返回 = I2.调用值(处理, [请求], {}, 节点)
             except BaseException as e:
@@ -492,18 +577,11 @@ def _模块服务(I):
             except OSError:
                 pass
 
+    _钩子["单次处理"] = _单次处理
+    _钩子["应答复用"] = _应答复用函数
+
     def _循环(服务, 处理, I2, 节点):
-        while not 服务.停标志.is_set():
-            try:
-                套, 址 = 服务.监听.套接字.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            try:
-                _单次处理(I2, 节点, 套, 址, 处理)
-            except Exception as e:      # 一次请求崩了，不能拖垮整个服务
-                服务.出错 = e
+        _循环体(服务, 处理, I2, 节点, _单次处理)
 
     def _停服务(服务):
         # 和句柄上的 `关闭（）` 是同一段逻辑，别写两份

@@ -15,7 +15,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "youya"
-version = "0.12.46"
+version = "0.12.56"
 description = "幼雅（zwyy）：一门中文静态类型编程语言，解释器 + C 后端，自带 IDE 与 110 个生态库"
 readme = "README.md"
 requires-python = ">=3.9"
