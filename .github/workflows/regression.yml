@@ -51,6 +51,9 @@ jobs:
       - name: 主回归（解释器 + C 后端 + 帮助）
         run: python tests/跑测试.py
 
+      - name: 儿童模式 / 教学模式（0.12.57 起）
+        run: python tests/儿童增强.py
+
       - name: 帮助示例（每条 帮助 里的示例真跑）
         run: python tests/检查帮助示例.py
 

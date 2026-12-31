@@ -958,6 +958,34 @@ class 语法分析器:
             return 节点("汇编块", 行=tok.行, 列=tok.列, 源=tok.值)
 
         if tok.类型 == "PYBLOCK":
+            # 教学模式放行「裸 py 段」（0.12.57）：孩子写 `py … end` 不必先记
+            # `声明` 这个词。教学档以外照旧严格要求——工程文件里 `py` 是一个
+            # 承诺，得写明。
+            from .教学 import 是教学 as _是教学
+            if _是教学():
+                语言 = tok.附加 or "py"
+                禁 = self.禁止内嵌
+                if "全部" in 禁 or 语言 in 禁:
+                    raise 语法错误(
+                        f"文件开头写了 `预声明 非 {语言}`，这里不能再用 `{语言}` 块",
+                        tok.行, tok.列, self.文件, self.取行(tok.行),
+                        "要么把这段改写成幼雅，要么把文件头那条 `预声明` 删掉",
+                    )
+                self.前进()
+                干净, 导入表, 导出表 = 剥内嵌指令(tok.值)
+                if 语言 == "py":
+                    try:
+                        ast.parse(干净)
+                    except SyntaxError as e:
+                        raise 语法错误(
+                            f"`py` 块里的 Python 语法错了：{e.msg}",
+                            tok.行 + (e.lineno or 1), 1, self.文件,
+                            self.取行(tok.行),
+                            f"块内第 {e.lineno} 行：{(e.text or '').strip()}",
+                        ) from None
+                return 节点("py块", 行=tok.行, 列=tok.列, 源=干净,
+                            语言=语言, 导入=导入表, 导出=导出表,
+                            原文=tok.值)
             raise 语法错误(
                 f"`{tok.附加 or 'py'}` 块前面要写 `声明`",
                 tok.行, tok.列, self.文件, self.取行(tok.行),

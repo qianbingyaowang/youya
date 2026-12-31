@@ -222,6 +222,13 @@ class 幼雅错误(Exception):
             行列表.append(f"  {空白} │ {前导}{'^' * 宽}")
             行列表.append("")
         行列表.append("  " + self.教学说法())
+        # 0.12.57：说完「哪里错了」，再给一句「现在做什么」——孩子最缺的是这一步，
+        # 不是术语。按类别给，不按消息拼凑；档位越低话越短。
+        try:
+            from .教学 import 下一步 as _下一步
+            行列表.append("  下一步：" + _下一步(self.类别, 教学模式))
+        except Exception:                      # noqa: BLE001  提示层不许把主流程带崩
+            pass
         内嵌 = 内嵌报错(self.消息)
         for 句 in str(self.消息).split("；"):
             句 = 句.strip()
